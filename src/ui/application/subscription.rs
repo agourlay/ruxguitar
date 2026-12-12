@@ -71,6 +71,14 @@ impl RuxApplication {
                 keyboard::Key::Character(c) if c.eq_ignore_ascii_case("m") => {
                     Some(Message::ToggleMute)
                 }
+                // `+` needs Shift on many layouts, so `=` zooms in too
+                keyboard::Key::Character("=" | "+") if modifiers.command() => Some(Message::ZoomIn),
+                keyboard::Key::Character("-") if modifiers.command() => Some(Message::ZoomOut),
+                // by position too: the digit row types `à` on AZERTY
+                keyboard::Key::Character("0") if modifiers.command() => Some(Message::ZoomReset),
+                _ if modifiers.command() && physical_key == Physical::Code(Code::Digit0) => {
+                    Some(Message::ZoomReset)
+                }
                 keyboard::Key::Character(c)
                     if modifiers.command() && c.eq_ignore_ascii_case("w") =>
                 {

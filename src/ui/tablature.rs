@@ -332,6 +332,13 @@ impl Tablature {
         Some(self.offset_for_line_top(line))
     }
 
+    /// Turn to the page starting on the focused measure's line, wherever
+    /// the view was: after a new layout, the old offset points elsewhere.
+    pub fn turn_to_focused_page(&mut self) -> f32 {
+        self.page_top_line = self.line_tracker.get_line(self.focused_measure());
+        self.offset_for_line_top(self.page_top_line)
+    }
+
     /// Scroll offset putting `line` at the top of the view.
     fn offset_for_line_top(&self, line: u32) -> f32 {
         if line <= 1 {

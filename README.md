@@ -25,6 +25,7 @@ The design of the application is described in details in the blog article "[Play
     - `1` to `9` jump to a track
     - `S` / `M` toggle solo/mute
     - `Ctrl+W` close the tab
+    - `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom in/out/reset
     - `F11` toggle fullscreen
 - Open files via the picker or drag-and-drop
 

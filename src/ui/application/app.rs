@@ -8,7 +8,7 @@ use crate::config::{Config, SessionState};
 use crate::parser::parse_gp_data;
 use crate::ui::picker::{FilePickerError, load_file, open_file_dialog};
 use crate::ui::selection_drag::{DragRelease, SelectionDrag};
-use crate::ui::selections::{TempoSelection, TrackSelection};
+use crate::ui::selections::{TempoSelection, TrackSelection, UiScale};
 use crate::ui::song_info::SongDisplayInfo;
 use crate::ui::tablature::Tablature;
 use crate::ui::track_overview::{PLAYING_MARGIN, TrackOverview};
@@ -52,6 +52,11 @@ pub struct RuxApplication {
     /// Built once per tone: iced asks for it on every refresh.
     theme: Theme,
     window_height: f32,
+    /// How big the whole window is drawn.
+    ui_scale: UiScale,
+    /// The zoom changed: bring the focused measure back into view once the
+    /// tablature is laid out again.
+    refocus_after_layout: bool,
     pub(super) selection_drag: SelectionDrag,
     current_tab_path: Option<PathBuf>,
     session_restore: Option<SessionRestore>,
@@ -187,11 +192,18 @@ pub enum Message {
     CloseRequested,
     /// Close the tab, back to the start screen, where the next launch opens too.
     CloseTab,
+    /// Draw the whole window one step bigger.
+    ZoomIn,
+    /// Draw the whole window one step smaller.
+    ZoomOut,
+    /// Draw the whole window at its normal size.
+    ZoomReset,
 }
 
 impl RuxApplication {
     fn new(sound_font_file: Option<PathBuf>, config: Config) -> Self {
         let session = config.session().clone();
+        let ui_scale = UiScale::new(session.ui_scale_percentage);
         Self {
             song: None,
             tablature_id: Id::new("tablature-outer-container"),
@@ -213,7 +225,10 @@ impl RuxApplication {
             notice_count: 0,
             theme_choice: None,
             theme: rux_theme(is_dark(None, theme::Mode::None)),
+            // iced opens the window scaled up: its logical size stays the same
             window_height: WINDOW_SIZE.height,
+            ui_scale,
+            refocus_after_layout: false,
             selection_drag: SelectionDrag::Idle,
             current_tab_path: None,
             session_restore: None,
@@ -333,6 +348,7 @@ impl RuxApplication {
             beat_index,
             selection_start,
             selection_end,
+            ui_scale_percentage: self.ui_scale.percentage,
         };
         self.prefs.master_volume = master_volume;
         log::debug!(
@@ -412,6 +428,7 @@ impl RuxApplication {
             .subscription(Self::subscription)
             .default_font(iced::Font::MONOSPACE)
             .theme(Self::theme)
+            .scale_factor(|app| app.ui_scale.factor())
             .font(ICONS_FONT)
             .window_size(WINDOW_SIZE)
             .centered()
@@ -642,6 +659,25 @@ impl RuxApplication {
             .map_or_else(Task::none, |(id, offset)| scroll_to(id, offset))
     }
 
+    /// Draw the whole window at `scale`, and lay the tablature out again
+    /// for the room it now has.
+    fn set_ui_scale(&mut self, scale: UiScale) -> Task<Message> {
+        if scale == self.ui_scale {
+            return Task::none();
+        }
+        // the window keeps its size on screen: no resize event tells the
+        // overview its height in the new logical pixels
+        self.window_height *= self.ui_scale.factor() / scale.factor();
+        self.ui_scale = scale;
+        if let Some(song) = &mut self.song {
+            song.overview.window_resized(self.window_height);
+            self.refocus_after_layout = true;
+        }
+        self.persist_session();
+        let notice = self.notify(format!("Zoom {scale}"));
+        Task::batch([Task::done(Message::WindowResized), notice])
+    }
+
     /// Show another track, keeping the focused measure, and bring its row
     /// of the overview into view.
     fn select_track(&mut self, index: usize) -> Task<Message> {
@@ -844,6 +880,15 @@ impl RuxApplication {
                 }
                 Task::done(Message::WindowResized)
             }
+            Message::ZoomIn => self
+                .ui_scale
+                .larger()
+                .map_or_else(Task::none, |scale| self.set_ui_scale(scale)),
+            Message::ZoomOut => self
+                .ui_scale
+                .smaller()
+                .map_or_else(Task::none, |scale| self.set_ui_scale(scale)),
+            Message::ZoomReset => self.set_ui_scale(UiScale::default()),
             Message::DesktopToneChanged(tone) => {
                 self.theme = rux_theme(is_dark(self.theme_choice, tone));
                 Task::none()
@@ -876,7 +921,16 @@ impl RuxApplication {
                 if tablature_container_size.width > 0.0
                     && let Some(session) = SessionRestore::take_on_layout(&mut self.session_restore)
                 {
+                    // the restore scrolls to its own measure
+                    self.refocus_after_layout = false;
                     return self.apply_session_restore(&session);
+                }
+                if std::mem::take(&mut self.refocus_after_layout)
+                    && let Some(LoadedSong { tablature, .. }) = &mut self.song
+                {
+                    let y = tablature.turn_to_focused_page();
+                    let scroll_id = tablature.scroll_id.clone();
+                    return scroll_to(scroll_id, AbsoluteOffset { x: 0.0, y });
                 }
                 Task::none()
             }
@@ -1028,6 +1082,42 @@ mod tests {
         let _ = app.update(Message::FocusTick(tick));
         let tab = &app.song.as_ref().unwrap().tablature;
         assert_eq!((tab.focused_measure(), tab.focused_beat()), (measure, 1));
+    }
+
+    #[test]
+    fn zooming_saves_the_scale_and_brings_the_focused_measure_back_on_top() {
+        let mut app = app_with_demo_song();
+        let _ = app.update(Message::TablatureResized(Size::new(1024.0, 768.0)));
+        let middle = app.song.as_ref().unwrap().tablature.measure_count() / 2;
+        let _ = app.update(Message::TrackOverviewMeasure(0, middle));
+
+        let _ = app.update(Message::ZoomIn);
+        assert_eq!(app.config.session().ui_scale_percentage, 110);
+        // the same window holds fewer logical pixels
+        assert!((app.window_height - WINDOW_SIZE.height / 1.1).abs() < 0.01);
+        assert!(app.refocus_after_layout);
+
+        // the new layout puts the focused measure's line on top of the page
+        // a big step, so the measure lands on another line
+        let _ = app.update(Message::TablatureResized(Size::new(512.0, 384.0)));
+        assert!(!app.refocus_after_layout);
+        let tab = &mut app.song.as_mut().unwrap().tablature;
+        assert_eq!(tab.page_scroll_offset(middle), None, "already on top");
+
+        let _ = app.update(Message::ZoomReset);
+        assert_eq!(app.config.session().ui_scale_percentage, 100);
+        assert!((app.window_height - WINDOW_SIZE.height).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_saved_zoom_applies_from_the_start() {
+        let session = SessionState {
+            ui_scale_percentage: 200,
+            ..SessionState::default()
+        };
+        let app = RuxApplication::new(None, Config::in_memory(session));
+        assert_eq!(app.ui_scale.percentage, 200);
+        assert!((app.window_height - WINDOW_SIZE.height).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -1209,6 +1299,7 @@ mod tests {
             selection_end: Some(9),
             tempo_percentage: 75,
             master_volume: 0.5,
+            ui_scale_percentage: 100,
         };
         let config = Config::in_memory(session.clone());
         let mut app = RuxApplication::new(Some(path.with_extension("missing-soundfont")), config);

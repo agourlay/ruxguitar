@@ -24,6 +24,8 @@ pub struct SessionState {
     pub beat_index: usize,
     pub selection_start: Option<usize>,
     pub selection_end: Option<usize>,
+    /// How big the whole window is drawn, in percent.
+    pub ui_scale_percentage: u32,
 }
 
 impl Default for SessionState {
@@ -37,6 +39,7 @@ impl Default for SessionState {
             beat_index: 0,
             selection_start: None,
             selection_end: None,
+            ui_scale_percentage: 100,
         }
     }
 }

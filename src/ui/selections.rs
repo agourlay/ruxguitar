@@ -51,6 +51,53 @@ impl Display for TempoSelection {
     }
 }
 
+/// How much bigger than normal the whole window is drawn, in percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiScale {
+    pub percentage: u32,
+}
+
+impl Default for UiScale {
+    fn default() -> Self {
+        Self::new(Self::NORMAL)
+    }
+}
+
+impl UiScale {
+    const NORMAL: u32 = 100;
+    const MIN: u32 = 50;
+    const MAX: u32 = 300;
+    const STEP: u32 = 10;
+
+    /// Kept in range and on a step, as a saved value may be neither.
+    pub fn new(percentage: u32) -> Self {
+        let percentage = percentage.clamp(Self::MIN, Self::MAX);
+        let percentage = (percentage + Self::STEP / 2) / Self::STEP * Self::STEP;
+        Self { percentage }
+    }
+
+    /// One step bigger, if not already the biggest.
+    pub fn larger(self) -> Option<Self> {
+        (self.percentage < Self::MAX).then(|| Self::new(self.percentage + Self::STEP))
+    }
+
+    /// One step smaller, if not already the smallest.
+    pub fn smaller(self) -> Option<Self> {
+        (self.percentage > Self::MIN).then(|| Self::new(self.percentage - Self::STEP))
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    pub fn factor(self) -> f32 {
+        self.percentage as f32 / 100.0
+    }
+}
+
+impl Display for UiScale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}%", self.percentage)
+    }
+}
+
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct TrackSelection {
     pub index: usize,
@@ -185,6 +232,23 @@ mod tests {
         // a session may hold any percentage, the steps only know the presets
         assert_eq!(TempoSelection::new(75).faster(), None);
         assert_eq!(TempoSelection::new(75).slower(), None);
+    }
+
+    #[test]
+    fn ui_scale_steps_by_ten_and_stops_at_both_ends() {
+        let normal = UiScale::default();
+        assert_eq!(normal.larger(), Some(UiScale::new(110)));
+        assert_eq!(normal.smaller(), Some(UiScale::new(90)));
+        assert_eq!(UiScale::new(300).larger(), None);
+        assert_eq!(UiScale::new(50).smaller(), None);
+    }
+
+    #[test]
+    fn a_saved_ui_scale_is_brought_back_in_range_and_on_a_step() {
+        assert_eq!(UiScale::new(0).percentage, 50);
+        assert_eq!(UiScale::new(1000).percentage, 300);
+        assert_eq!(UiScale::new(124).percentage, 120);
+        assert_eq!(UiScale::new(125).percentage, 130);
     }
 
     #[test]
