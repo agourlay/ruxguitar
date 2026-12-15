@@ -85,8 +85,8 @@ For instance I like to use `FluidR3_GM.sf2` which is present on most systems and
 
 - **Why is the sound not working on Linux?**
   - Getting the error `The requested device is no longer available. For example, it has been unplugged`.
-  - You are most likely using `PulseAudio` or `Pipewire` which are not supported.
-  - Install compatibility packages `pulseaudio-alsa` or `pipewire-alsa` (requires a restart of the audio service).
+  - The application plays through ALSA, which needs a compatibility package to reach a `PipeWire` or `PulseAudio` sound server.
+  - Install `pipewire-alsa`, or `pulseaudio-alsa` on `PulseAudio`, then restart the audio service.
 
 ## Installation
 
