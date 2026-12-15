@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
           # native Arm runner: no cross-compiling of the ALSA bindings
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
@@ -71,13 +71,13 @@ jobs:
 
   publish-crate:
     name: "Publish on crates.io"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout the repository
         uses: actions/checkout@v6
       # Install dependencies per OS
       # copy the dependencies step from the ci.yml file
-      - name: Install dependencies (ubuntu-latest)
+      - name: Install dependencies (ubuntu-24.04)
         run: |
           sudo apt update
           sudo apt-get install libasound2-dev
