@@ -182,7 +182,6 @@ impl MidiSequencer {
         assert!(self.last_tick <= current_tick);
 
         // all events with tick in (last_tick, current_tick]
-        // TODO could be improved by saving `end_index` to the next `start_index`
         let start_index = self
             .sorted_events
             .partition_point(|event| event.tick <= self.last_tick);

@@ -65,7 +65,7 @@ pub struct CliArgs {
     /// Optional path to a sound font file.
     #[arg(long)]
     sound_font_file: Option<PathBuf>,
-    /// Optional path to tab file to by-pass the file picker.
+    /// Optional path to a tab file, to skip the file picker.
     #[arg(long)]
     tab_file_path: Option<PathBuf>,
     /// Track to open, numbered from 1 as in the track overview.

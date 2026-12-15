@@ -44,7 +44,7 @@ Usage: ruxguitar [OPTIONS]
 
 Options:
       --sound-font-file <SOUND_FONT_FILE>  Optional path to a sound font file
-      --tab-file-path <TAB_FILE_PATH>      Optional path to tab file to by-pass the file picker
+      --tab-file-path <TAB_FILE_PATH>      Optional path to a tab file, to skip the file picker
       --track <TRACK>                      Track to open, numbered from 1 as in the track overview
       --no-antialiasing                    Disable antialiasing
       --theme <THEME>                      Force the color theme [possible values: light, dark]
@@ -72,7 +72,7 @@ For instance I like to use `FluidR3_GM.sf2` which is present on most systems and
   - Check the necessary dependencies for your system from the [CI configuration](https://github.com/agourlay/ruxguitar/blob/master/.github/workflows/ci.yml).
 
 - **Why is the file picker not opening on Linux?**
-  - Install the `XDG Destop Portal` package for your [desktop environment](https://wiki.archlinux.org/title/XDG_Desktop_Portal#List_of_backends_and_interfaces).
+  - Install the `XDG Desktop Portal` package for your [desktop environment](https://wiki.archlinux.org/title/XDG_Desktop_Portal#List_of_backends_and_interfaces).
 
 - **Why are the strings not rendered on the tablature?**
   - You might need to disable antialiasing using the `--no-antialiasing` option.
