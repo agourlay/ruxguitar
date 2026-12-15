@@ -1,4 +1,4 @@
-"""Fill the static landing page with the five archives from a GitHub release."""
+"""Fill the static landing page with the six archives from a GitHub release."""
 
 import json
 import sys
@@ -14,7 +14,10 @@ PLATFORMS = {
         ("aarch64-apple-darwin.tar.gz", "Apple silicon"),
         ("x86_64-apple-darwin.tar.gz", "Intel"),
     ],
-    "Linux": [("x86_64-unknown-linux-gnu.tar.gz", "Intel / AMD (x64)")],
+    "Linux": [
+        ("x86_64-unknown-linux-gnu.tar.gz", "Intel / AMD (x64)"),
+        ("aarch64-unknown-linux-gnu.tar.gz", "Arm (aarch64)"),
+    ],
 }
 
 

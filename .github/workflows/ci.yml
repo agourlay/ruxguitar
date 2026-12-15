@@ -32,6 +32,26 @@ jobs:
       - name: Check cargo clippy warnings
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+  linux-arm-build:
+    name: Linux Arm CI
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+      - name: Update apt
+        run: sudo apt update
+      - name: Install alsa
+        run: sudo apt-get install libasound2-dev
+      - name: Install stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Build
+        run: cargo build --locked
+      - name: Run tests
+        run: cargo test --locked
+      - name: Check cargo clippy warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
   macos-build:
     name: macOS CI
     runs-on: macOS-latest
