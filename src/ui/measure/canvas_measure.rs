@@ -1,21 +1,16 @@
 //! The canvas widget drawing one measure of a track, and its click handling.
 
-use super::beat::{BeatSlot, draw_annotations, draw_beat};
-use super::columns::{
-    Column, column_annotations, column_at_tick, measure_columns, separated_drum_rows, voice_beats,
-};
-use super::layout::{
-    BEAT_LENGTH, HALF_BEAT_LENGTH, MEASURE_NOTES_PADDING, MIN_BEAT_WIDTH, MIN_MEASURE_WIDTH,
-    RowSpacing, SECOND_RHYTHM_BAND, Staff, column_natural_width, lead_in_width, measure_height,
-    spacing_for_quarter,
-};
+use super::beat::{draw_annotations, draw_beat};
+use super::columns::{column_annotations, column_at_tick, separated_drum_rows};
+use super::geometry::{BeatSlot, MeasureGeometry};
+use super::layout::{MEASURE_NOTES_PADDING, RowSpacing, SECOND_RHYTHM_BAND, Staff, measure_height};
 use super::rhythm::{draw_rhythm, draw_tuplet_bracket, tuplet_runs};
 use super::staff::{
     BarEnd, BarStart, draw_alternative_ending, draw_bar_end, draw_bar_start, draw_focused_box,
     draw_selection_fill, draw_string_lines, draw_time_signature,
 };
-use crate::parser::song_parser::{KeySignature, MeasureHeader, Song, TripletFeel};
-use crate::ui::application::Message;
+use crate::parser::model::{KeySignature, MeasureHeader, Song, TripletFeel};
+use crate::ui::message::Message;
 use crate::ui::utils::TablatureColors;
 use iced::advanced::mouse;
 use iced::advanced::text::Shaping::Auto;
@@ -41,16 +36,10 @@ pub struct CanvasMeasure {
     /// The focused column: the beats of every voice starting together.
     focused_column: usize,
     canvas_cache: Cache,
-    measure_len: f32,
-    /// The moments the beats of the measure start, shared by its voices.
-    columns: Vec<Column>,
+    geometry: MeasureGeometry,
     /// On a drum track, the rows of the other voices' beats with a note
     /// moved off a row already used in its column, by (voice, beat).
     drum_rows: HashMap<(usize, usize), Vec<i8>>,
-    // natural width of each column and their sum (immutable song data,
-    // computed once instead of on every redraw)
-    column_widths: Vec<f32>,
-    natural_beats_len: f32,
     pub total_measure_len: f32,
     pub vertical_measure_height: f32,
     has_time_signature: bool,
@@ -79,52 +68,17 @@ impl CanvasMeasure {
         let track = &song.tracks[track_id];
         let measure = &track.measures[measure_id];
         let measure_header = &song.measure_headers[measure_id];
-        let columns = measure_columns(measure);
-        // the measure is spaced by its shortest note, of any voice drawn. A
-        // beat flagged empty carries no time, so it has no say, as
-        // TuxGuitar's own skips it. The fallback is for a measure with
-        // nothing to space by: a floor here would widen the long notes it is
-        // meant to protect
-        let quarter_spacing = columns
-            .iter()
-            .flat_map(|column| &column.beats)
-            .map(|&(voice, beat)| &measure.voices[voice].beats[beat])
-            .filter(|beat| !beat.empty)
-            .map(|beat| spacing_for_quarter(&beat.duration))
-            .fold(0.0_f32, f32::max);
-        let quarter_spacing = if quarter_spacing > 0.0 {
-            quarter_spacing
-        } else {
-            MIN_BEAT_WIDTH
-        };
+        let geometry = MeasureGeometry::new(measure, measure_header, has_time_signature, &lyrics);
+        let total_measure_len = geometry.width();
         let is_drums = song
             .midi_channels
             .iter()
             .any(|c| c.channel_id == track.channel_id && c.is_percussion());
         let drum_rows = if is_drums {
-            separated_drum_rows(measure, &columns, track.strings.len())
+            separated_drum_rows(measure, &geometry.columns, track.strings.len())
         } else {
             HashMap::new()
         };
-        let column_widths: Vec<f32> = (0..columns.len())
-            .map(|index| column_natural_width(measure, &columns, index, quarter_spacing, &lyrics))
-            .collect();
-        let natural_beats_len: f32 = column_widths.iter().sum();
-        let measure_len = MIN_MEASURE_WIDTH.max(natural_beats_len);
-        // total length of measure (padding on both sides)
-        let mut total_measure_len = measure_len + MEASURE_NOTES_PADDING * 2.0;
-        // extra space for time signature
-        if has_time_signature {
-            total_measure_len += BEAT_LENGTH;
-        }
-        // extra space for repeat open bar with dots
-        if measure_header.repeat_open {
-            total_measure_len += BEAT_LENGTH + HALF_BEAT_LENGTH;
-        }
-        // extra space for repeat close bar with dots
-        if measure_header.repeat_close > 0 {
-            total_measure_len += BEAT_LENGTH + HALF_BEAT_LENGTH;
-        }
         let string_count = track.strings.len();
         // the tempo, key and feel are shown on the first measure and again
         // wherever they change
@@ -139,6 +93,7 @@ impl CanvasMeasure {
         let has_lyrics = lyrics.iter().any(|syllable| !syllable.is_empty());
         let row_needs = RowSpacing::for_measure(
             measure,
+            &geometry.columns,
             measure_header,
             has_tempo_label,
             has_key_signature || has_triplet_feel,
@@ -154,11 +109,8 @@ impl CanvasMeasure {
             pointer_drag_active: false,
             focused_column: 0,
             canvas_cache: Cache::default(),
-            measure_len,
-            columns,
+            geometry,
             drum_rows,
-            column_widths,
-            natural_beats_len,
             total_measure_len,
             vertical_measure_height,
             has_time_signature,
@@ -208,11 +160,6 @@ impl CanvasMeasure {
             .into()
     }
 
-    /// The fixed overhead width (padding, time signature, repeats) that doesn't scale with beats.
-    fn overhead_width(&self) -> f32 {
-        self.total_measure_len - self.measure_len
-    }
-
     #[cfg(test)]
     pub const fn is_selected(&self) -> bool {
         self.is_selected
@@ -249,12 +196,12 @@ impl CanvasMeasure {
 
     /// The column playing at `tick`, an absolute tick of the measure.
     pub fn column_at_tick(&self, tick: u32) -> usize {
-        column_at_tick(&self.columns, tick)
+        column_at_tick(&self.geometry.columns, tick)
     }
 
     /// The column's start, as an absolute tick of the measure.
     pub fn column_start(&self, column: usize) -> Option<u32> {
-        self.columns.get(column).map(|column| column.start)
+        self.geometry.columns.get(column).map(|column| column.start)
     }
 
     pub fn clear_canvas_cache(&self) {
@@ -265,43 +212,9 @@ impl CanvasMeasure {
     /// `draw` (clicks in the leading padding select the first column, clicks
     /// past the last column the last one).
     pub(super) fn beat_at_x(&self, x: f32, actual_width: f32) -> usize {
-        let measure_header = &self.song.measure_headers[self.measure_id];
-        let actual_measure_len = actual_width - self.overhead_width();
-        let width_scale = if self.natural_beats_len > 0.0 {
-            actual_measure_len / self.natural_beats_len
-        } else {
-            1.0
-        };
-        let mut beat_x = 0.0;
-        if self.has_time_signature {
-            beat_x += BEAT_LENGTH;
-        }
-        if measure_header.repeat_open {
-            beat_x += BEAT_LENGTH;
-        }
-        beat_x += MEASURE_NOTES_PADDING;
-        for (column, width) in self.column_widths.iter().enumerate() {
-            beat_x += width * width_scale;
-            if x < beat_x {
-                return column;
-            }
-        }
-        // past the last column: the nearest visible one, never a zero-width
-        // column of empty beats that may close the measure
-        let measure = &self.song.tracks[self.track_id].measures[self.measure_id];
-        self.columns
-            .iter()
-            .rposition(|column| {
-                column
-                    .beats
-                    .iter()
-                    .any(|&(voice, beat)| !measure.voices[voice].beats[beat].empty)
-            })
-            .unwrap_or_else(|| self.column_widths.len().saturating_sub(1))
+        self.geometry.beat_at_x(x, actual_width)
     }
-}
 
-impl CanvasMeasure {
     /// Paint the measure: its staff, labels, beats and bar lines, across
     /// the width it was actually given.
     fn paint(&self, frame: &mut Frame<Renderer>, colors: TablatureColors) {
@@ -425,43 +338,18 @@ impl CanvasMeasure {
         width: f32,
     ) {
         let measure = &self.song.tracks[self.track_id].measures[self.measure_id];
-        log::debug!("{} columns", self.columns.len());
-        let mut beat_start = 0.0;
-        if self.has_time_signature {
-            beat_start += BEAT_LENGTH;
-        }
-        if header.repeat_open {
-            beat_start += BEAT_LENGTH;
-        }
-        // the extra width the measure was given goes to its beats
-        let width_scale = if self.natural_beats_len > 0.0 {
-            (width - self.overhead_width()) / self.natural_beats_len
-        } else {
-            1.0
-        };
-        // every position is known before any beat is drawn: slides and
-        // hammer-ons reach for the next note on their string
-        let column_x = beat_x_positions(
-            beat_start + MEASURE_NOTES_PADDING,
-            &self.column_widths,
-            width_scale,
-        );
-        // the room after a column, up to the grace notes and slide-ins the
-        // next one draws before itself
-        let column_span = |column: usize| {
-            let beat_width = self.column_widths[column] * width_scale;
-            let next_lead_in = self.columns.get(column + 1).map_or(0.0, |next| {
-                next.beats
-                    .iter()
-                    .map(|&(voice, beat)| lead_in_width(&measure.voices[voice].beats[beat]))
-                    .fold(0.0, f32::max)
-            });
-            beat_width - next_lead_in
-        };
+        log::debug!("{} columns", self.geometry.columns.len());
+        let scaled = self.geometry.scaled(width);
+        let column_x = &scaled.edges[..self.geometry.columns.len()];
+        let width_scale = scaled.scale;
+        let column_span = |column| self.geometry.span(column, width_scale);
 
         for (voice_index, voice) in measure.voices.iter().enumerate() {
-            let positions = self.voice_positions(voice_index, &column_x);
-            for (index, _, column) in voice_beats(measure, &self.columns, voice_index) {
+            let positions = self
+                .geometry
+                .voice_positions(measure, voice_index, column_x);
+            for (index, &column) in self.geometry.beat_columns[voice_index].iter().enumerate() {
+                let Some(column) = column else { continue };
                 let slot = BeatSlot {
                     beats: &voice.beats,
                     positions: &positions,
@@ -521,7 +409,7 @@ impl CanvasMeasure {
         }
 
         // the effects above the staff, once per column for all its voices
-        for (column_index, column) in self.columns.iter().enumerate() {
+        for (column_index, column) in self.geometry.columns.iter().enumerate() {
             let annotations = column_annotations(measure, column);
             if !annotations.is_empty() {
                 draw_annotations(
@@ -535,54 +423,14 @@ impl CanvasMeasure {
             }
         }
     }
-
-    /// Where each beat of a voice starts: at its column, or for a beat not
-    /// drawn (a rest of a voice past the first) where its tick falls between
-    /// the columns around it, so neighbouring notes still find their way.
-    fn voice_positions(&self, voice: usize, column_x: &[f32]) -> Vec<f32> {
-        let measure = &self.song.tracks[self.track_id].measures[self.measure_id];
-        measure.voices[voice]
-            .beats
-            .iter()
-            .enumerate()
-            .map(|(index, beat)| {
-                if let Some(column) = self
-                    .columns
-                    .iter()
-                    .position(|column| column.beats.contains(&(voice, index)))
-                {
-                    return column_x[column];
-                }
-                let at = column_at_tick(&self.columns, beat.start);
-                let (Some(column), Some(&x)) = (self.columns.get(at), column_x.get(at)) else {
-                    return column_x.first().copied().unwrap_or(0.0);
-                };
-                match (self.columns.get(at + 1), column_x.get(at + 1)) {
-                    (Some(next), Some(&next_x)) if next.start > column.start => {
-                        let progress = beat.start.saturating_sub(column.start) as f32
-                            / (next.start - column.start) as f32;
-                        x + (next_x - x) * progress.min(1.0)
-                    }
-                    _ => x,
-                }
-            })
-            .collect()
-    }
-}
-
-#[derive(Debug, Default)]
-pub enum MeasureInteraction {
-    #[default]
-    None,
-    Clicked,
 }
 
 impl canvas::Program<Message> for CanvasMeasure {
-    type State = MeasureInteraction;
+    type State = ();
 
     fn update(
         &self,
-        state: &mut Self::State,
+        _state: &mut Self::State,
         event: &Event,
         bounds: Rectangle,
         cursor: Cursor,
@@ -594,7 +442,6 @@ impl canvas::Program<Message> for CanvasMeasure {
                 let cursor_position = cursor.position_in(bounds).unwrap();
                 let beat_id = self.beat_at_x(cursor_position.x, bounds.width);
                 let press_position = cursor.position().expect("cursor inside measure bounds");
-                *state = MeasureInteraction::Clicked;
                 return Some(Action::publish(Message::SelectionDragStart(
                     self.measure_id,
                     beat_id,
@@ -637,19 +484,6 @@ impl canvas::Program<Message> for CanvasMeasure {
             .draw(renderer, bounds.size(), |frame| self.paint(frame, colors));
         vec![tab]
     }
-}
-
-/// Where each beat starts: one after the other from `start`, each as wide
-/// as its natural width scaled to the room the measure was given.
-pub(super) fn beat_x_positions(start: f32, natural_widths: &[f32], width_scale: f32) -> Vec<f32> {
-    natural_widths
-        .iter()
-        .scan(start, |x, width| {
-            let position = *x;
-            *x += width * width_scale;
-            Some(position)
-        })
-        .collect()
 }
 
 /// Whether a measure states its key: when it changes, or when a song opens

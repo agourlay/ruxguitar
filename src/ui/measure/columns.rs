@@ -5,8 +5,8 @@
 //! timeline. The first voice is laid out as it always was, one column per beat;
 //! the other voices only add the beats that sound, their rests left unshown.
 
-use super::beat::{Annotation, beat_annotations};
-use crate::parser::song_parser::{Beat, Measure};
+use super::annotations::{Annotation, beat_annotations};
+use crate::parser::model::{Beat, Measure};
 use std::collections::HashMap;
 
 /// The beats of every voice starting at the same tick.
@@ -87,26 +87,6 @@ pub(super) fn column_annotations(measure: &Measure, column: &Column) -> Vec<Anno
     annotations.sort_unstable();
     annotations.dedup();
     annotations
-}
-
-/// The beats a voice draws, with the column each one sits in.
-pub(super) fn voice_beats<'a>(
-    measure: &'a Measure,
-    columns: &[Column],
-    voice: usize,
-) -> impl Iterator<Item = (usize, &'a Beat, usize)> {
-    let column_of: Vec<Option<usize>> = (0..measure.voices[voice].beats.len())
-        .map(|beat| {
-            columns
-                .iter()
-                .position(|column| column.beats.contains(&(voice, beat)))
-        })
-        .collect();
-    measure.voices[voice]
-        .beats
-        .iter()
-        .enumerate()
-        .filter_map(move |(index, beat)| column_of[index].map(|column| (index, beat, column)))
 }
 
 /// The rows the notes of a drum track's other voices are drawn on, where

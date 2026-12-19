@@ -234,11 +234,19 @@ impl Default for Tempo {
     }
 }
 
+/// A tempo change inside a measure, relative to its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TempoChange {
+    pub offset: u32,
+    pub bpm: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct MeasureHeader {
     pub start: u32,
     pub time_signature: TimeSignature,
     pub tempo: Tempo,
+    pub tempo_changes: Vec<TempoChange>,
     pub marker: Option<Marker>,
     pub repeat_open: bool,
     /// Alternative ending bitmask: bit i set = ending i+1 plays on repetition i.
@@ -256,6 +264,7 @@ impl Default for MeasureHeader {
             start: QUARTER_TIME,
             time_signature: TimeSignature::default(),
             tempo: Tempo::default(),
+            tempo_changes: Vec::new(),
             marker: None,
             repeat_open: false,
             repeat_alternative: 0,
@@ -267,6 +276,15 @@ impl Default for MeasureHeader {
 }
 
 impl MeasureHeader {
+    pub fn tempo_at(&self, score_tick: u32) -> u32 {
+        let offset = score_tick.saturating_sub(self.start);
+        self.tempo_changes
+            .iter()
+            .rev()
+            .find(|change| change.offset <= offset)
+            .map_or(self.tempo.value, |change| change.bpm)
+    }
+
     pub fn length(&self) -> u32 {
         let numerator = u32::from(self.time_signature.numerator);
         let denominator = self.time_signature.denominator.time();
@@ -278,6 +296,18 @@ impl MeasureHeader {
 pub struct TimeSignature {
     pub numerator: u8,
     pub denominator: Duration,
+}
+
+impl TimeSignature {
+    pub fn new(numerator: u8, denominator: u8) -> Option<Self> {
+        (numerator != 0 && denominator.is_power_of_two() && denominator <= 64).then(|| Self {
+            numerator,
+            denominator: Duration {
+                value: u16::from(denominator),
+                ..Default::default()
+            },
+        })
+    }
 }
 
 impl Default for TimeSignature {
@@ -467,57 +497,30 @@ pub struct PitchClass {
     /// flat (-1), none (0) or sharp (1).
     pub accidental: i8,
     pub value: i8,
-    pub sharp: bool,
 }
 
 impl PitchClass {
-    pub fn from(just: i8, accidental: Option<i8>, sharp: Option<bool>) -> PitchClass {
-        let mut p = PitchClass {
-            just,
-            accidental: 0,
-            value: -1,
-            sharp: true,
-            note: String::with_capacity(2),
+    /// GP5 supplies an accidental for artificial harmonics. Otherwise use
+    /// the same sharp spelling as the tuning labels.
+    pub fn new(just: i8, accidental: Option<i8>) -> Self {
+        let just = just.rem_euclid(12);
+        let value = (i16::from(just) + i16::from(accidental.unwrap_or(0))).rem_euclid(12) as i8;
+        let accidental =
+            accidental.unwrap_or_else(|| i8::from(SHARP_NOTES[value as usize].ends_with('#')));
+        let just = (i16::from(value) - i16::from(accidental)).rem_euclid(12) as i8;
+        let suffix = match accidental {
+            -1 => "b",
+            1 => "#",
+            _ => "",
         };
-        let pitch: i8;
-        let accidental2: i8;
-        if let Some(a) = accidental {
-            pitch = p.just;
-            accidental2 = a;
-        } else {
-            let value = p.just % 12;
-            p.note = if value >= 0 {
-                String::from(SHARP_NOTES[value as usize])
-            } else {
-                String::from(SHARP_NOTES[(12 + value) as usize])
-            };
-            if p.note.ends_with('b') {
-                accidental2 = -1;
-                p.sharp = false;
-            } else if p.note.ends_with('#') {
-                accidental2 = 1;
-            } else {
-                accidental2 = 0;
-            }
-            pitch = value - accidental2;
+        let note = format!("{}{suffix}", SHARP_NOTES[just as usize]);
+        Self {
+            note,
+            just,
+            accidental,
+            value,
         }
-        p.just = pitch % 12;
-        p.accidental = accidental2;
-        p.value = p.just + accidental2;
-        if sharp.is_none() {
-            p.sharp = p.accidental >= 0;
-        }
-        p
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HarmonicType {
-    Natural,
-    Artificial,
-    Tapped,
-    Pinch,
-    Semi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,29 +556,16 @@ pub const NATURAL_FREQUENCIES: [(i32, i32); 6] = [
     (3, 31),  //AH3 (+31 frets)
 ];
 
+/// Older formats encode artificial harmonics as a frequency table index.
+/// GP5 instead gives the written pitch and octave together.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarmonicEffect {
-    pub kind: HarmonicType,
-    /// Index into [`NATURAL_FREQUENCIES`] selecting the key offset for
-    /// non-natural harmonics, like TuxGuitar's `TGEffectHarmonic.data`.
-    pub data: usize,
-    // artificial harmonic
-    pub pitch: Option<PitchClass>,
-    pub octave: Option<Octave>,
-    // tapped harmonic
-    pub right_hand_fret: Option<i8>,
-}
-
-impl Default for HarmonicEffect {
-    fn default() -> Self {
-        HarmonicEffect {
-            kind: HarmonicType::Natural,
-            data: 0,
-            pitch: None,
-            octave: None,
-            right_hand_fret: None,
-        }
-    }
+pub enum HarmonicEffect {
+    Natural,
+    Artificial { interval: usize },
+    ArtificialPitch { pitch: PitchClass, octave: Octave },
+    Tapped { right_hand_fret: Option<u8> },
+    Pinch { interval: usize },
+    Semi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,16 +727,9 @@ impl Default for NoteEffect {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Chord {
     pub length: u8,
-    pub sharp: Option<bool>,
-    pub root: Option<PitchClass>,
-    pub bass: Option<PitchClass>,
-    pub add: Option<bool>,
     pub name: String,
     pub first_fret: Option<u32>,
     pub strings: Vec<i8>,
-    pub omissions: Vec<bool>,
-    pub show: Option<bool>,
-    pub new_format: Option<bool>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -839,29 +822,12 @@ pub struct Beat {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Voice {
-    pub measure_index: i16,
     pub beats: Vec<Beat>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Measure {
-    pub key_signature: KeySignature,
-    pub time_signature: TimeSignature,
-    pub track_index: usize,
-    pub header_index: usize,
     pub voices: Vec<Voice>,
-}
-
-impl Default for Measure {
-    fn default() -> Self {
-        Measure {
-            key_signature: KeySignature::new(0, false),
-            time_signature: TimeSignature::default(),
-            track_index: 0,
-            header_index: 0,
-            voices: vec![],
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -869,9 +835,6 @@ pub struct Track {
     pub number: i32,
     pub offset: i32,
     pub channel_id: u8,
-    pub solo: bool,
-    pub mute: bool,
-    pub visible: bool,
     pub name: String,
     pub strings: Vec<(i32, i32)>,
     pub color: i32,
@@ -886,9 +849,6 @@ impl Default for Track {
             number: 1,
             offset: 0,
             channel_id: 0,
-            solo: false,
-            mute: false,
-            visible: true,
             name: String::new(),
             strings: vec![],
             color: 0,
@@ -927,27 +887,27 @@ mod tests {
 
     #[test]
     fn a_pitch_without_accidental_is_spelled_with_sharps() {
-        let c_sharp = PitchClass::from(1, None, None);
+        let c_sharp = PitchClass::new(1, None);
         assert_eq!(c_sharp.note, "C#");
         assert_eq!((c_sharp.just, c_sharp.accidental, c_sharp.value), (0, 1, 1));
-        assert!(c_sharp.sharp);
-        let e = PitchClass::from(4, None, None);
+
+        let e = PitchClass::new(4, None);
         assert_eq!(e.note, "E");
         assert_eq!((e.just, e.accidental, e.value), (4, 0, 4));
     }
 
     #[test]
     fn a_pitch_wraps_around_the_octave() {
-        assert_eq!(PitchClass::from(13, None, None).note, "C#");
-        assert_eq!(PitchClass::from(-1, None, None).note, "B");
+        assert_eq!(PitchClass::new(13, None).note, "C#");
+        assert_eq!(PitchClass::new(-1, None).note, "B");
     }
 
     #[test]
     fn an_explicit_flat_spells_the_pitch_flat() {
         // B flat: B lowered by one
-        let b_flat = PitchClass::from(11, Some(-1), None);
+        let b_flat = PitchClass::new(11, Some(-1));
         assert_eq!((b_flat.just, b_flat.accidental, b_flat.value), (11, -1, 10));
-        assert!(!b_flat.sharp);
+        assert_eq!(b_flat.note, "Bb");
     }
 
     #[test]

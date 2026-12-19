@@ -1,7 +1,7 @@
 use crate::audio::playback_order::PlaybackTimeline;
-use crate::parser::song_parser::Song;
-use crate::ui::application::Message;
+use crate::parser::model::Song;
 use crate::ui::measure::{CanvasMeasure, RowSpacing};
+use crate::ui::message::Message;
 use iced::widget::{Id, Row, column, scrollable};
 use iced::{Element, Length};
 use std::rc::Rc;
@@ -25,6 +25,8 @@ pub struct Tablature {
     timeline: Rc<PlaybackTimeline>,
     /// Absolute score tick, retained even on tracks with fewer beat columns.
     focused_tick: u32,
+    /// A repeated beat can have several distinct times in the song.
+    playback_tick: u32,
 }
 
 impl Tablature {
@@ -36,6 +38,7 @@ impl Tablature {
     ) -> Self {
         let measure_count = song.measure_headers.len();
         let mut tab = Self {
+            playback_tick: timeline.seek_tick(0),
             focused_tick: song.measure_headers.first().map_or(0, |h| h.start),
             song,
             track_id,
@@ -139,10 +142,10 @@ impl Tablature {
     /// Map playback repeats onto the original score, then find the beat
     /// column at or before that tick on the selected track.
     pub fn focus_on_tick(&mut self, tick: u32) {
-        if let Some((measure, original_tick)) =
-            self.timeline.position(&self.song.measure_headers, tick)
+        if let Some((measure, original_tick)) = self.timeline.position(tick)
             && let Some(canvas) = self.canvas_measures.get(measure)
         {
+            self.playback_tick = tick;
             self.focus_at(measure, canvas.column_at_tick(original_tick), original_tick);
         }
     }
@@ -158,26 +161,36 @@ impl Tablature {
     }
 
     pub fn focus_on_measure(&mut self, new_measure_id: usize) {
-        self.focus_on_measure_beat(new_measure_id, 0);
+        // A pickup can start well after the barline. A measure jump keeps
+        // the lead-in, while a click on its first beat goes to that note.
+        if let Some(header) = self.song.measure_headers.get(new_measure_id) {
+            self.playback_tick = self.timeline.seek_tick(new_measure_id);
+            self.focus_at(new_measure_id, 0, header.start);
+        }
     }
 
     pub fn focus_on_measure_beat(&mut self, new_measure_id: usize, beat_id: usize) {
         let Some(canvas) = self.canvas_measures.get(new_measure_id) else {
             return;
         };
-        let tick = canvas
-            .column_start(beat_id)
-            .unwrap_or(self.song.measure_headers[new_measure_id].start);
+        let start = self.song.measure_headers[new_measure_id].start;
+        // Preserve the saved beat even when this track has no matching
+        // column. Playback can still start at the measure boundary.
+        let tick = canvas.column_start(beat_id).unwrap_or(start);
+        let offset = tick.saturating_sub(start);
+        self.playback_tick = self
+            .timeline
+            .seek_tick(new_measure_id)
+            .saturating_add(offset);
         self.focus_at(new_measure_id, beat_id, tick);
     }
 
-    /// Tick offset of a beat column from the start of its measure.
-    pub fn beat_tick_offset(&self, measure_id: usize, beat_id: usize) -> u32 {
-        let measure_start = self.song.measure_headers[measure_id].start;
-        self.canvas_measures
-            .get(measure_id)
-            .and_then(|canvas| canvas.column_start(beat_id))
-            .map_or(0, |start| start.saturating_sub(measure_start))
+    pub const fn playback_tick(&self) -> u32 {
+        self.playback_tick
+    }
+
+    pub fn playback_time(&self, percentage: u32) -> (f64, f64) {
+        self.timeline.time(self.playback_tick, percentage)
     }
 
     pub const fn focused_measure(&self) -> usize {
@@ -487,6 +500,35 @@ mod tests {
         (0..tab.measure_count())
             .filter(|&index| tab.canvas_measures[index].is_selected())
             .collect()
+    }
+
+    #[test]
+    fn measure_jumps_keep_the_lead_in_before_a_pickup() {
+        use crate::parser::model::{Beat, Measure, MeasureHeader, QUARTER_TIME, Track, Voice};
+        let pickup = Beat {
+            start: 4 * QUARTER_TIME,
+            ..Beat::default()
+        };
+        let song = Rc::new(Song {
+            measure_headers: vec![MeasureHeader::default()],
+            tracks: vec![Track {
+                strings: vec![(1, 64)],
+                measures: vec![Measure {
+                    voices: vec![Voice {
+                        beats: vec![pickup],
+                    }],
+                }],
+                ..Track::default()
+            }],
+            ..Song::default()
+        });
+        let timeline = Rc::new(PlaybackTimeline::new(&song.measure_headers));
+        let mut tab = Tablature::new(song, 0, Id::new("pickup"), timeline);
+        tab.focus_on_measure_beat(0, 0);
+        assert_eq!(tab.playback_tick(), 4 * QUARTER_TIME);
+        tab.focus_on_measure(0);
+        assert_eq!(tab.playback_tick(), QUARTER_TIME);
+        assert_eq!(tab.playback_time(100).0, 0.0);
     }
 
     #[test]

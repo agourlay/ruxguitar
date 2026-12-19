@@ -6,10 +6,10 @@
 
 use crate::RuxError;
 use crate::parser::gp67::document::{
-    DEFAULT_PERCUSSION_CHANNEL, GpxAutomation, GpxBar, GpxBeat, GpxBendCurve, GpxChord,
-    GpxDirection, GpxDocument, GpxDynamic, GpxHarmonicType, GpxMasterBar, GpxNote, GpxRhythm,
-    GpxTrack, GpxVoice,
+    DEFAULT_PERCUSSION_CHANNEL, GpxBar, GpxBeat, GpxBendCurve, GpxChord, GpxDirection, GpxDocument,
+    GpxDynamic, GpxHarmonicType, GpxMasterBar, GpxNote, GpxRhythm, GpxTempo, GpxTrack, GpxVoice,
 };
+use crate::parser::model::TimeSignature;
 use roxmltree::{Document, Node};
 
 /// GPIF schema flavour. GP6 (`.gpx`) and GP7 (`.gp`) share most of the document
@@ -82,12 +82,12 @@ pub fn read_document(xml: &str, version: GpifVersion) -> Result<GpxDocument, Rux
     read_score(root, &mut gpx);
     read_automations(root, &mut gpx);
     read_tracks(root, &mut gpx, version);
-    read_master_bars(root, &mut gpx);
-    read_bars(root, &mut gpx);
-    read_voices(root, &mut gpx);
-    read_beats(root, &mut gpx);
+    read_master_bars(root, &mut gpx)?;
+    read_bars(root, &mut gpx)?;
+    read_voices(root, &mut gpx)?;
+    read_beats(root, &mut gpx)?;
     read_notes(root, &mut gpx);
-    read_rhythms(root, &mut gpx);
+    read_rhythms(root, &mut gpx)?;
     Ok(gpx)
 }
 
@@ -117,13 +117,34 @@ fn read_automations(root: Node, gpx: &mut GpxDocument) {
         return;
     };
     for node in element_children(automations, "Automation") {
-        gpx.automations.push(GpxAutomation {
-            kind: child_text(node, "Type"),
-            bar_id: child_int(node, "Bar", 0),
-            value: child_int_array(node, "Value", ' ').unwrap_or_default(),
-            linear: child_bool(node, "Linear"),
-            position: child_int(node, "Position", 0),
-            visible: child_bool(node, "Visible"),
+        if child_text(node, "Type").as_deref() != Some("Tempo") {
+            continue;
+        }
+        let Some(value) = child_int_array(node, "Value", ' ') else {
+            continue;
+        };
+        let [tempo, unit] = value[..] else { continue };
+        let Some(bar_id) = usize::try_from(child_int(node, "Bar", 0)).ok() else {
+            continue;
+        };
+        let position = child_text(node, "Position")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let tempo = i64::from(tempo);
+        let bpm = match unit {
+            1 => tempo / 2,
+            3 => tempo + tempo / 2,
+            4 => tempo * 2,
+            5 => tempo * 3,
+            _ => tempo,
+        }
+        .clamp(1, i64::from(u32::MAX)) as u32;
+        gpx.tempos.push(GpxTempo {
+            bar_id,
+            position,
+            bpm,
         });
     }
 }
@@ -134,7 +155,6 @@ fn read_tracks(root: Node, gpx: &mut GpxDocument, version: GpifVersion) {
     };
     for node in element_children(tracks, "Track") {
         let mut track = GpxTrack {
-            id: attr_int(node, "id"),
             name: child_text(node, "Name")
                 .unwrap_or_default()
                 .replace('\n', "")
@@ -250,8 +270,6 @@ fn read_chords(properties: Node, track: &mut GpxTrack) {
             let mut chord = GpxChord {
                 id: attr_int(item, "id"),
                 name: attr(item, "name").map(str::to_string),
-                string_count: Some(string_count),
-                fret_count: attr_int_opt(diagram, "fretCount"),
                 base_fret,
                 frets: vec![None; string_count.max(0) as usize],
             };
@@ -296,14 +314,24 @@ fn read_chord_fingering(diagram: Node, frets: &mut [Option<i32>]) -> bool {
     found
 }
 
-fn read_master_bars(root: Node, gpx: &mut GpxDocument) {
+fn read_master_bars(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
     let Some(master_bars) = child(root, "MasterBars") else {
-        return;
+        return Ok(());
     };
     for node in element_children(master_bars, "MasterBar") {
         let mut mbar = GpxMasterBar {
-            bar_ids: child_int_array(node, "Bars", ' ').unwrap_or_default(),
-            time: child_int_array(node, "Time", '/'),
+            bar_ids: child_ids(node, "Bars")?.unwrap_or_default(),
+            time: match child_text(node, "Time") {
+                Some(time) => time
+                    .split_once('/')
+                    .and_then(|(num, den)| {
+                        TimeSignature::new(num.trim().parse().ok()?, den.trim().parse().ok()?)
+                    })
+                    .ok_or_else(|| {
+                        RuxError::ParsingError(format!("Invalid time signature: {time}"))
+                    })?,
+                None => TimeSignature::default(),
+            },
             triplet_feel: child_text(node, "TripletFeel"),
             alternate_endings: child_int_array(node, "AlternateEndings", ' '),
             ..Default::default()
@@ -312,7 +340,9 @@ fn read_master_bars(root: Node, gpx: &mut GpxDocument) {
         if let Some(repeat) = child(node, "Repeat") {
             mbar.repeat_start = attr_bool(repeat, "start");
             if attr_bool(repeat, "end") {
-                mbar.repeat_count = attr_int(repeat, "count") - 1;
+                mbar.repeat_count = attr_int(repeat, "count")
+                    .saturating_sub(1)
+                    .clamp(0, i32::from(i8::MAX)) as i8;
             }
         }
         if let Some(key) = child(node, "Key") {
@@ -326,37 +356,39 @@ fn read_master_bars(root: Node, gpx: &mut GpxDocument) {
 
         gpx.master_bars.push(mbar);
     }
+    Ok(())
 }
 
-fn read_bars(root: Node, gpx: &mut GpxDocument) {
+fn read_bars(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
     let Some(bars) = child(root, "Bars") else {
-        return;
+        return Ok(());
     };
     for node in element_children(bars, "Bar") {
         gpx.bars.push(GpxBar {
             id: attr_int(node, "id"),
-            voice_ids: child_int_array(node, "Voices", ' ').unwrap_or_default(),
-            clef: child_text(node, "Clef"),
+            voice_ids: child_ids(node, "Voices")?.unwrap_or_default(),
             simile_mark: child_text(node, "SimileMark"),
         });
     }
+    Ok(())
 }
 
-fn read_voices(root: Node, gpx: &mut GpxDocument) {
+fn read_voices(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
     let Some(voices) = child(root, "Voices") else {
-        return;
+        return Ok(());
     };
     for node in element_children(voices, "Voice") {
         gpx.voices.push(GpxVoice {
             id: attr_int(node, "id"),
-            beat_ids: child_int_array(node, "Beats", ' ').unwrap_or_default(),
+            beat_ids: child_ids(node, "Beats")?.unwrap_or_default(),
         });
     }
+    Ok(())
 }
 
-fn read_beats(root: Node, gpx: &mut GpxDocument) {
+fn read_beats(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
     let Some(beats) = child(root, "Beats") else {
-        return;
+        return Ok(());
     };
     for node in element_children(beats, "Beat") {
         let mut beat = GpxBeat {
@@ -367,7 +399,7 @@ fn read_beats(root: Node, gpx: &mut GpxDocument) {
                 .and_then(|r| attr_int_opt(r, "ref"))
                 .unwrap_or(0),
             tremolo: child_int_array(node, "Tremolo", '/'),
-            note_ids: child_int_array(node, "Notes", ' '),
+            note_ids: child_ids(node, "Notes")?,
             chord_id: child_int_opt(node, "Chord"),
             fade_in: child_text(node, "Fadding").as_deref() == Some("FadeIn"),
             grace_notes: child_text(node, "GraceNotes"),
@@ -398,6 +430,7 @@ fn read_beats(root: Node, gpx: &mut GpxDocument) {
 
         gpx.beats.push(beat);
     }
+    Ok(())
 }
 
 fn read_notes(root: Node, gpx: &mut GpxDocument) {
@@ -488,21 +521,31 @@ fn read_curve_point(curve: &mut GpxBendCurve, point: &str, property: Node) {
     *slot = child_int_opt(property, "Float");
 }
 
-fn read_rhythms(root: Node, gpx: &mut GpxDocument) {
+fn read_rhythms(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
     let Some(rhythms) = child(root, "Rhythms") else {
-        return;
+        return Ok(());
     };
     for node in element_children(rhythms, "Rhythm") {
-        let primary_tuplet = child(node, "PrimaryTuplet");
+        let primary_tuplet = child(node, "PrimaryTuplet")
+            .map(|tuplet| {
+                let component = |name| {
+                    u8::try_from(attr_int(tuplet, name))
+                        .ok()
+                        .filter(|&value| value != 0)
+                        .ok_or_else(|| RuxError::ParsingError(format!("Invalid tuplet {name}")))
+                };
+                Ok::<_, RuxError>((component("num")?, component("den")?))
+            })
+            .transpose()?;
         let augmentation_dot = child(node, "AugmentationDot");
         gpx.rhythms.push(GpxRhythm {
             id: attr_int(node, "id"),
             note_value: child_text(node, "NoteValue"),
-            primary_tuplet_den: primary_tuplet.map_or(1, |n| attr_int(n, "den")),
-            primary_tuplet_num: primary_tuplet.map_or(1, |n| attr_int(n, "num")),
+            primary_tuplet,
             augmentation_dot_count: augmentation_dot.map_or(0, |n| attr_int(n, "count")),
         });
     }
+    Ok(())
 }
 
 /// Find the lowest non-percussion MIDI channel not yet used by any track.
@@ -546,10 +589,6 @@ fn child_text(node: Node, name: &str) -> Option<String> {
     child(node, name).map(element_text)
 }
 
-fn child_bool(node: Node, name: &str) -> bool {
-    child_text(node, name).as_deref() == Some("true")
-}
-
 /// Integer content of the first child element named `name`, or `default`.
 fn child_int(node: Node, name: &str, default: i32) -> i32 {
     child_int_opt(node, name).unwrap_or(default)
@@ -559,10 +598,32 @@ fn child_int_opt(node: Node, name: &str) -> Option<i32> {
     child_text(node, name).as_deref().and_then(to_int)
 }
 
+/// Keep each reference in its original slot. An invalid ID must never
+/// silently refer to the first bar, voice, beat or note.
+fn child_ids(node: Node, name: &str) -> Result<Option<Vec<i32>>, RuxError> {
+    child_text(node, name)
+        .map(|ids| {
+            ids.split_whitespace()
+                .map(|id| {
+                    id.parse()
+                        .map_err(|_| RuxError::ParsingError(format!("Invalid {name} ID: {id}")))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
 /// Split the child element's text on `sep` and parse each piece as an integer
 /// (unparseable pieces become 0). Returns `None` when the child is absent.
 fn child_int_array(node: Node, name: &str, sep: char) -> Option<Vec<i32>> {
     let text = child_text(node, name)?;
+    if sep == ' ' {
+        return Some(
+            text.split_whitespace()
+                .map(|p| to_int(p).unwrap_or(0))
+                .collect(),
+        );
+    }
     Some(
         text.trim()
             .split(sep)
@@ -601,6 +662,34 @@ fn to_int(s: &str) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::parser::gp67::file_system::GpxFileSystem;
+
+    #[test]
+    fn references_ignore_whitespace_but_reject_invalid_ids() {
+        let read = |ids| {
+            read_document(
+                &format!(
+                    "<GPIF><MasterBars><MasterBar><Bars>{ids}</Bars></MasterBar></MasterBars></GPIF>"
+                ),
+                GpifVersion::Gp7,
+            )
+        };
+        assert_eq!(
+            read(" 0  1\n2\t-1 ").unwrap().master_bars[0].bar_ids,
+            [0, 1, 2, -1]
+        );
+        assert!(read("  ").unwrap().master_bars[0].bar_ids.is_empty());
+        assert!(read("0 x 1").is_err());
+    }
+
+    #[test]
+    fn invalid_timing_is_rejected_before_conversion() {
+        for xml in [
+            "<GPIF><MasterBars><MasterBar><Time>4/0</Time></MasterBar></MasterBars></GPIF>",
+            r#"<GPIF><Rhythms><Rhythm><PrimaryTuplet num="256" den="2"/></Rhythm></Rhythms></GPIF>"#,
+        ] {
+            assert!(read_document(xml, GpifVersion::Gp7).is_err());
+        }
+    }
 
     // Only fixtures committed to the repo (test-files/ is otherwise gitignored).
     const FIXTURES: &[&str] = &["test-files/Tyr - Evening Star.gpx"];

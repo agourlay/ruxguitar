@@ -1,6 +1,7 @@
 pub mod application;
 mod icons;
 mod measure;
+mod message;
 mod picker;
 mod selection_drag;
 mod selections;

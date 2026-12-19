@@ -1,8 +1,8 @@
 use super::MidiBuilder;
 use super::effects::{apply_triplet_feel, compute_stroke_offsets};
-use crate::audio::midi_event::{FIRST_TICK, MidiEvent, MidiEventType};
+use crate::audio::midi_event::{EventSource, FIRST_TICK, MidiEvent, MidiEventType};
 use crate::audio::playback_order::compute_playback_order;
-use crate::parser::song_parser::{
+use crate::parser::model::{
     Beat, BeatStrokeDirection, DURATION_EIGHTH, DURATION_SIXTEENTH, Note, NoteEffect, NoteType,
     TripletFeel,
 };
@@ -10,7 +10,6 @@ use crate::parser::song_parser_tests::parse_gp_file;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 #[test]
 fn test_midi_events_for_all_files() {
@@ -22,14 +21,11 @@ fn test_midi_events_for_all_files() {
         if path.is_dir() {
             continue;
         }
-        let extension = path.extension().unwrap();
-        if extension != "gp5"
-            && extension != "gp4"
-            && extension != "gp3"
-            && extension != "gpx"
-            && extension != "gp"
-            && extension != "gtp"
-        {
+        if !path.extension().is_some_and(|extension| {
+            crate::parser::SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|&supported| extension.eq_ignore_ascii_case(supported))
+        }) {
             continue;
         }
         let file_name = path.file_name().unwrap().to_str().unwrap();
@@ -37,7 +33,6 @@ fn test_midi_events_for_all_files() {
         let file_path = path.to_str().unwrap();
         let song = parse_gp_file(file_path)
             .unwrap_or_else(|err| panic!("Failed to parse file: {file_name}\n{err}"));
-        let song = Rc::new(song);
         let builder = MidiBuilder::new();
         let events = builder.build_for_song(&song);
         assert!(!events.is_empty(), "No events found for {file_name}");
@@ -86,7 +81,21 @@ fn assert_notes_released(events: &[MidiEvent], file_name: &str) {
 }
 
 fn print_event(event: &MidiEvent) -> String {
-    format!("{:?} {:?} {:?}", event.tick, event.event, event.track)
+    // The snapshots predate typed sources and reserve Some(255) for clicks.
+    // Keep that notation, but never let a file track compare equal to a click.
+    let prefix = format!("{} {:?}", event.tick, event.event);
+    match event.source {
+        EventSource::Global => format!("{prefix} None"),
+        EventSource::Metronome => format!("{prefix} Some(255)"),
+        EventSource::Track(255) => format!("{prefix} Track(255)"),
+        EventSource::Track(id) => format!("{prefix} Some({id})"),
+    }
+}
+
+#[test]
+fn the_last_track_and_the_click_have_distinct_snapshots() {
+    let line = |source| print_event(&MidiEvent::new_note_on(960, source, 75, 100, 9));
+    assert_ne!(line(EventSource::Metronome), line(EventSource::Track(255)));
 }
 
 fn validate_gold_rendered_result(events: &[MidiEvent], gold_path: PathBuf) {
@@ -112,7 +121,6 @@ fn validate_gold_rendered_result(events: &[MidiEvent], gold_path: PathBuf) {
 fn test_midi_events_for_demo_song() {
     const FILE_PATH: &str = "test-files/Demo v5.gp5";
     let song = parse_gp_file(FILE_PATH).unwrap();
-    let song = Rc::new(song);
     let builder = MidiBuilder::new();
     let events = builder.build_for_song(&song);
 
@@ -121,127 +129,127 @@ fn test_midi_events_for_demo_song() {
 
     // assert number of tracks
     let track_count = song.tracks.len();
-    let unique_tracks: HashSet<_> = events.iter().map(|event| event.track).collect();
-    assert_eq!(unique_tracks.len(), track_count + 2); // plus None for info events and the metronome
+    let unique_tracks: HashSet<_> = events.iter().map(|event| event.source).collect();
+    assert_eq!(unique_tracks.len(), track_count + 2); // plus Global for info events and the metronome
 
     // skip the channel setup messages
     let rhythm_track_events: Vec<_> = events
         .iter()
-        .filter(|e| e.track == Some(0) && e.tick != FIRST_TICK)
+        .filter(|e| e.source == EventSource::Track(0) && e.tick != FIRST_TICK)
         .collect();
 
     // C5 ON
     let event = &rhythm_track_events[0];
     assert_eq!(event.tick, 960);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 60, 95)));
 
     let event = &rhythm_track_events[1];
     assert_eq!(event.tick, 960);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 55, 95)));
 
     let event = &rhythm_track_events[2];
     assert_eq!(event.tick, 960);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 48, 127)));
 
     // C5 OFF
     let event = &rhythm_track_events[3];
     assert_eq!(event.tick, 1440);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 60)));
 
     let event = &rhythm_track_events[4];
     assert_eq!(event.tick, 1440);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 55)));
 
     let event = &rhythm_track_events[5];
     assert_eq!(event.tick, 1440);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 48)));
 
     // single note `3` on string `1` (E2)
     let event = &rhythm_track_events[6];
     assert_eq!(event.tick, 1440);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 48, 95)));
 
     // single note OFF (palm mute)
     let event = &rhythm_track_events[7];
     assert_eq!(event.tick, 1605);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 48)));
 
     // single note `3` on string `1` (E2)
     let event = &rhythm_track_events[8];
     assert_eq!(event.tick, 1920);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 48, 95)));
 
     // single note OFF (palm mute)
     let event = &rhythm_track_events[9];
     assert_eq!(event.tick, 2085);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 48)));
 
     // C5 ON
     let event = &rhythm_track_events[10];
     assert_eq!(event.tick, 2400);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 60, 95)));
 
     let event = &rhythm_track_events[11];
     assert_eq!(event.tick, 2400);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 55, 95)));
 
     let event = &rhythm_track_events[12];
     assert_eq!(event.tick, 2400);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 48, 127)));
 
     // skip the channel setup messages
     let solo_track_events: Vec<_> = events
         .iter()
-        .filter(|e| e.track == Some(1) && e.tick != FIRST_TICK)
+        .filter(|e| e.source == EventSource::Track(1) && e.tick != FIRST_TICK)
         .collect();
 
     // trill ON
     let event = &solo_track_events[0];
     assert_eq!(event.tick, 12480);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOn(2, 69, 95)));
 
     // trill OFF
     let event = &solo_track_events[1];
     assert_eq!(event.tick, 12720);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOff(2, 69)));
 
     // trill ON
     let event = &solo_track_events[2];
     assert_eq!(event.tick, 12720);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOn(2, 72, 95)));
 
     // trill OFF
     let event = &solo_track_events[3];
     assert_eq!(event.tick, 12960);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOff(2, 72)));
 
     // trill ON
     let event = &solo_track_events[4];
     assert_eq!(event.tick, 12960);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOn(2, 69, 95)));
 
     // trill OFF
     let event = &solo_track_events[5];
     assert_eq!(event.tick, 13200);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOff(2, 69)));
 
     // pass some trill notes...
@@ -249,49 +257,49 @@ fn test_midi_events_for_demo_song() {
     // trill ON
     let event = &solo_track_events[30];
     assert_eq!(event.tick, 16080);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOn(2, 72, 95)));
 
     // trill OFF
     let event = &solo_track_events[31];
     assert_eq!(event.tick, 16319);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOff(2, 72)));
 
     // tremolo ON (repeated section)
     let event = &solo_track_events[32];
     assert_eq!(event.tick, 27840);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOn(2, 60, 95)));
 
     // tremolo OFF (now a sixteenth note: 240 ticks, matching the reference)
     let event = &solo_track_events[33];
     assert_eq!(event.tick, 28080);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOff(2, 60)));
 
     // note ON (after all tremolo and repeated sections)
     let event = &solo_track_events[48];
     assert_eq!(event.tick, 77760);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOn(2, 63, 95)));
 
     // note OFF
     let event = &solo_track_events[49];
     assert_eq!(event.tick, 78240);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOff(2, 63)));
 
     // note ON hammer
     let event = &solo_track_events[50];
     assert_eq!(event.tick, 78240);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOn(2, 65, 70)));
 
     // note OFF hammer
     let event = &solo_track_events[51];
     assert_eq!(event.tick, 78720);
-    assert_eq!(event.track, Some(1));
+    assert_eq!(event.source, EventSource::Track(1));
     assert!(matches!(event.event, MidiEventType::NoteOff(2, 65)));
 }
 
@@ -300,7 +308,7 @@ fn pitch_bends_stay_on_the_effect_channel() {
     // each track has a main channel and an effect channel: 0/1, 2/3, 6/7, 4/5
     // and the drums on 9
     const FILE_PATH: &str = "test-files/Demo v5.gp5";
-    let song = Rc::new(parse_gp_file(FILE_PATH).unwrap());
+    let song = parse_gp_file(FILE_PATH).unwrap();
     let events = MidiBuilder::new().build_for_song(&song);
     let main_channels: HashSet<i32> = [0, 2, 4, 6, 9].into();
 
@@ -317,7 +325,7 @@ fn pitch_bends_stay_on_the_effect_channel() {
     // the solo track plays its plain notes on 2 and its bent ones on 3
     let solo_note_channels: HashSet<i32> = events
         .iter()
-        .filter(|e| e.track == Some(1))
+        .filter(|e| e.source == EventSource::Track(1))
         .filter_map(|e| match e.event {
             MidiEventType::NoteOn(channel, ..) => Some(channel),
             _ => None,
@@ -330,7 +338,6 @@ fn pitch_bends_stay_on_the_effect_channel() {
 fn test_midi_events_for_bleed() {
     const FILE_PATH: &str = "test-files/Meshuggah - Bleed.gp5";
     let song = parse_gp_file(FILE_PATH).unwrap();
-    let song = Rc::new(song);
     let builder = MidiBuilder::new();
     let events = builder.build_for_song(&song);
 
@@ -339,63 +346,63 @@ fn test_midi_events_for_bleed() {
 
     // assert number of tracks
     let track_count = song.tracks.len();
-    let unique_tracks: HashSet<_> = events.iter().map(|event| event.track).collect();
+    let unique_tracks: HashSet<_> = events.iter().map(|event| event.source).collect();
     assert_eq!(unique_tracks.len(), track_count + 1); // plus the metronome
 
     // skip the channel setup messages
     let rhythm_track_events: Vec<_> = events
         .iter()
-        .filter(|e| e.track == Some(0) && e.tick != FIRST_TICK)
+        .filter(|e| e.source == EventSource::Track(0) && e.tick != FIRST_TICK)
         .collect();
 
     let event = &rhythm_track_events[44];
     assert_eq!(event.tick, 4800);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 39, 95)));
 
     let event = &rhythm_track_events[45];
     assert_eq!(event.tick, 4915);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 39)));
 
     let event = &rhythm_track_events[46];
     assert_eq!(event.tick, 5040);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 39, 95)));
 
     let event = &rhythm_track_events[47];
     assert_eq!(event.tick, 5155);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 39)));
 
     let event = &rhythm_track_events[48];
     assert_eq!(event.tick, 5280);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 39, 95)));
 
     let event = &rhythm_track_events[49];
     assert_eq!(event.tick, 5395);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 39)));
 
     let event = &rhythm_track_events[50];
     assert_eq!(event.tick, 5400);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 39, 95)));
 
     let event = &rhythm_track_events[51];
     assert_eq!(event.tick, 5515);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 39)));
 
     let event = &rhythm_track_events[52];
     assert_eq!(event.tick, 5520);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOn(0, 39, 95)));
 
     let event = &rhythm_track_events[53];
     assert_eq!(event.tick, 5635);
-    assert_eq!(event.track, Some(0));
+    assert_eq!(event.source, EventSource::Track(0));
     assert!(matches!(event.event, MidiEventType::NoteOff(0, 39)));
 }
 
@@ -461,7 +468,6 @@ fn playback_order_damage_control() {
     }
 
     // build MIDI events and verify they are sorted
-    let song = Rc::new(song);
     let builder = MidiBuilder::new();
     let events = builder.build_for_song(&song);
     assert!(!events.is_empty());
@@ -494,7 +500,6 @@ fn triplet_feel_guthrie_eric() {
     let measure_end = measure_start + song.measure_headers[first_triplet_idx].length();
 
     // build events and verify they are sorted
-    let song = Rc::new(song);
     let builder = MidiBuilder::new();
     let events = builder.build_for_song(&song);
     assert!(!events.is_empty());

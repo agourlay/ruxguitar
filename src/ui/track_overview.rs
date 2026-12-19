@@ -11,8 +11,8 @@
 //! The band of measure numbers stays on top while the rows scroll under it,
 //! and names a measure's marker when hovered.
 
-use crate::parser::song_parser::{Measure, Song};
-use crate::ui::application::Message;
+use crate::parser::model::{Measure, Song};
+use crate::ui::message::{Message, MixAction};
 use crate::ui::selections::TrackSelection;
 use crate::ui::utils::{TablatureColors, mix, toggle_style};
 use iced::advanced::mouse;
@@ -281,8 +281,18 @@ impl TrackOverview {
                 };
                 row![
                     name,
-                    toggle("S", "Solo", sound.solo, Message::ToggleTrackSolo(index)),
-                    toggle("M", "Mute", sound.muted, Message::ToggleTrackMute(index)),
+                    toggle(
+                        "S",
+                        "Solo",
+                        sound.solo,
+                        Message::TrackMix(MixAction::Solo, Some(index))
+                    ),
+                    toggle(
+                        "M",
+                        "Mute",
+                        sound.muted,
+                        Message::TrackMix(MixAction::Mute, Some(index))
+                    ),
                 ]
                 .into()
             });
@@ -758,7 +768,7 @@ impl canvas::Program<Message> for OverviewCanvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::song_parser::{Beat, Note, NoteEffect, Voice};
+    use crate::parser::model::{Beat, Note, NoteEffect, Voice};
 
     #[test]
     fn a_point_finds_its_square() {
@@ -786,7 +796,7 @@ mod tests {
 
     #[test]
     fn only_a_titled_marker_has_a_title_to_tell() {
-        use crate::parser::song_parser::{Marker, MeasureHeader};
+        use crate::parser::model::{Marker, MeasureHeader};
         let header = |title: Option<&str>| MeasureHeader {
             marker: title.map(|title| Marker {
                 title: title.to_string(),
@@ -913,11 +923,7 @@ mod tests {
 
     fn measure(beats: Vec<Beat>) -> Measure {
         Measure {
-            voices: vec![Voice {
-                measure_index: 0,
-                beats,
-            }],
-            ..Default::default()
+            voices: vec![Voice { beats }],
         }
     }
 

@@ -1,4 +1,4 @@
-use crate::ui::application::Message;
+use crate::ui::message::Message;
 use iced::theme::Palette;
 use iced::widget::{
     Container, button, center, column, container, mouse_area, opaque, stack, text, tooltip,

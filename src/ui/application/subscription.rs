@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::sync::Notify;
 
-use super::app::{Message, RuxApplication};
+use super::app::RuxApplication;
+use crate::ui::message::{Message, MixAction};
 
 impl RuxApplication {
-    #[allow(clippy::unused_self)]
     fn audio_player_beat_subscription(
         current_tick: Arc<AtomicU32>,
         beat_notify: Arc<Notify>,
@@ -66,10 +66,10 @@ impl RuxApplication {
                 keyboard::Key::Named(ArrowUp) => Some(Message::PreviousTrack),
                 keyboard::Key::Named(ArrowDown) => Some(Message::NextTrack),
                 keyboard::Key::Character(c) if c.eq_ignore_ascii_case("s") => {
-                    Some(Message::ToggleSolo)
+                    Some(Message::TrackMix(MixAction::Solo, None))
                 }
                 keyboard::Key::Character(c) if c.eq_ignore_ascii_case("m") => {
-                    Some(Message::ToggleMute)
+                    Some(Message::TrackMix(MixAction::Mute, None))
                 }
                 // `+` needs Shift on many layouts, so `=` zooms in too
                 keyboard::Key::Character("=" | "+") if modifiers.command() => Some(Message::ZoomIn),

@@ -1,40 +1,167 @@
-use crate::parser::song_parser::{MeasureHeader, QUARTER_TIME};
+use crate::parser::model::{MeasureHeader, QUARTER_TIME};
 
-/// Shared by the score cursor and count-in. Each visit to a repeated
-/// measure has its own playback start, even across alternate endings.
+/// One constant-tempo segment in expanded playback order.
+struct TempoPoint {
+    tick: u32,
+    bpm: u32,
+    seconds: f64,
+}
+
+impl TempoPoint {
+    fn seconds_at(&self, tick: u32) -> f64 {
+        let ticks = tick.saturating_sub(self.tick);
+        self.seconds
+            + f64::from(ticks) * 60.0 / f64::from(QUARTER_TIME) / f64::from(self.bpm.max(1))
+    }
+}
+
+struct MeasureTiming {
+    score_start: u32,
+    beat_ticks: u32,
+    length: u32,
+    /// Unused endings have no playback position.
+    first_tick: Option<u32>,
+}
+
+/// All consumers use the same visits, including skipped and repeated endings.
 pub struct PlaybackTimeline {
     pub(super) order: Vec<(usize, i64)>,
-    pub(super) first_occurrences: Vec<Option<u32>>,
+    measures: Vec<MeasureTiming>,
+    tempos: Vec<TempoPoint>,
+    end_tick: u32,
 }
 
 impl PlaybackTimeline {
     pub fn new(headers: &[MeasureHeader]) -> Self {
         let order = compute_playback_order(headers);
-        let first_occurrences = first_occurrence_ticks(headers, &order);
+        let mut measures: Vec<_> = headers
+            .iter()
+            .map(|header| MeasureTiming {
+                score_start: header.start,
+                beat_ticks: header.time_signature.denominator.time(),
+                length: header.length(),
+                first_tick: None,
+            })
+            .collect();
+        let mut tempos: Vec<TempoPoint> = Vec::new();
+        let mut end_tick = 0;
+        for &(measure, offset) in &order {
+            let header = &headers[measure];
+            let start = playback_tick(header.start, offset);
+            measures[measure].first_tick.get_or_insert(start);
+            end_tick = start.saturating_add(measures[measure].length);
+            let changes = header
+                .tempo_changes
+                .iter()
+                .map(|change| (start.saturating_add(change.offset), change.bpm));
+            for (tick, bpm) in std::iter::once((start, header.tempo.value)).chain(changes) {
+                if tempos.last().is_some_and(|point| point.bpm == bpm) {
+                    continue;
+                }
+                let seconds = tempos.last().map_or(0.0, |point| point.seconds_at(tick));
+                tempos.push(TempoPoint { tick, bpm, seconds });
+            }
+        }
         Self {
             order,
-            first_occurrences,
+            measures,
+            tempos,
+            end_tick,
         }
+    }
+
+    pub(super) fn tempo_changes(&self, initial: u32) -> impl Iterator<Item = (u32, u32)> {
+        self.tempos
+            .iter()
+            .enumerate()
+            .filter(move |(i, point)| *i != 0 || point.bpm != initial)
+            .map(|(_, point)| (point.tick, point.bpm))
+    }
+
+    fn segment(&self, tick: u32) -> Option<&TempoPoint> {
+        let next = self.tempos.partition_point(|point| point.tick <= tick);
+        self.tempos.get(next.saturating_sub(1))
+    }
+
+    pub(super) fn tempo_at(&self, tick: u32) -> Option<u32> {
+        self.segment(tick).map(|point| point.bpm)
+    }
+
+    /// Elapsed and total seconds at the selected playback speed.
+    pub fn time(&self, tick: u32, percentage: u32) -> (f64, f64) {
+        let Some(last) = self.tempos.last() else {
+            return (0.0, 0.0);
+        };
+        let scale = 100.0 / f64::from(percentage.max(1));
+        let elapsed = self
+            .segment(tick)
+            .map_or(0.0, |point| point.seconds_at(tick.min(self.end_tick)));
+        (elapsed * scale, last.seconds_at(self.end_tick) * scale)
+    }
+
+    pub(super) fn start_tick(&self) -> u32 {
+        self.tempos
+            .first()
+            .map_or(super::midi_event::FIRST_TICK, |point| point.tick)
+    }
+
+    pub(super) fn count_in(&self, tick: u32) -> Option<(u32, u32)> {
+        let (index, _) = self.position(tick)?;
+        let measure = &self.measures[index];
+        Some((measure.length, measure.beat_ticks))
+    }
+
+    /// Playback tick range `[start, end)` for an inclusive measure index range.
+    ///
+    /// The range covers the first playthrough of the selected measures that
+    /// the playback reaches: measures it never reaches (e.g. an unused
+    /// alternative ending) are skipped at either edge, and it ends with the
+    /// first occurrence of the last reached measure, so a repeat closing after
+    /// that measure is never pulled into the loop. A repeat inside the
+    /// selection plays as written, even through measures before the selection.
+    /// Returns `None` when no selected measure is ever played.
+    pub(super) fn loop_range(
+        &self,
+        start_measure: usize,
+        end_measure: usize,
+    ) -> Option<MeasureLoop> {
+        let selected = self.measures.get(start_measure..=end_measure)?;
+        let (first_offset, start) = selected
+            .iter()
+            .enumerate()
+            .find_map(|(offset, measure)| measure.first_tick.map(|tick| (offset, tick)))?;
+        let end = selected.iter().rev().find_map(|measure| {
+            measure
+                .first_tick
+                .map(|tick| tick.saturating_add(measure.length))
+        })?;
+        (end > start).then_some(MeasureLoop {
+            first_measure: start_measure + first_offset,
+            start_tick: start,
+            end_tick: end,
+        })
     }
 
     /// Seek to the first visit. An unused ending falls back to the
     /// nearest preceding measure that plays.
     pub fn seek_tick(&self, measure: usize) -> u32 {
-        self.first_occurrences[..=measure]
+        self.measures
+            .get(..=measure)
+            .unwrap_or_default()
             .iter()
             .rev()
-            .find_map(|&tick| tick)
+            .find_map(|measure| measure.first_tick)
             .unwrap_or(0)
     }
 
     /// The measure and original score tick at this playback position.
     /// Before playback begins, use the start of the first played measure.
-    pub fn position(&self, headers: &[MeasureHeader], tick: u32) -> Option<(usize, u32)> {
+    pub fn position(&self, tick: u32) -> Option<(usize, u32)> {
         let next = self.order.partition_point(|&(measure, offset)| {
-            playback_tick(headers[measure].start, offset) <= tick
+            playback_tick(self.measures[measure].score_start, offset) <= tick
         });
         let &(measure, offset) = self.order.get(next.saturating_sub(1))?;
-        let start = headers[measure].start;
+        let start = self.measures[measure].score_start;
         let elapsed = tick.saturating_sub(playback_tick(start, offset));
         Some((measure, start.saturating_add(elapsed)))
     }
@@ -130,19 +257,6 @@ pub fn playback_tick(original_tick: u32, tick_offset: i64) -> u32 {
     (i64::from(original_tick) + tick_offset) as u32
 }
 
-/// First playback tick of each measure, `None` for measures the playback
-/// never reaches (e.g. an alternative ending whose repetition never occurs).
-fn first_occurrence_ticks(headers: &[MeasureHeader], order: &[(usize, i64)]) -> Vec<Option<u32>> {
-    let mut first_ticks: Vec<Option<u32>> = vec![None; headers.len()];
-    for &(measure_index, tick_offset) in order {
-        let slot = &mut first_ticks[measure_index];
-        if slot.is_none() {
-            *slot = Some(playback_tick(headers[measure_index].start, tick_offset));
-        }
-    }
-    first_ticks
-}
-
 /// A loop over a measure selection, on the playback timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeasureLoop {
@@ -151,39 +265,6 @@ pub struct MeasureLoop {
     pub start_tick: u32,
     /// Exclusive end tick.
     pub end_tick: u32,
-}
-
-/// Playback tick range `[start, end)` for an inclusive measure index range.
-///
-/// The range covers the first playthrough of the selected measures that
-/// the playback reaches: measures it never reaches (e.g. an unused
-/// alternative ending) are skipped at either edge, and it ends with the
-/// first occurrence of the last reached measure, so a repeat closing after
-/// that measure is never pulled into the loop. A repeat inside the
-/// selection plays as written, even through measures before the selection.
-/// Returns `None` when no selected measure is ever played.
-pub fn measure_loop_tick_range(
-    headers: &[MeasureHeader],
-    first_occurrence_ticks: &[Option<u32>],
-    start_measure: usize,
-    end_measure: usize,
-) -> Option<MeasureLoop> {
-    let selected = first_occurrence_ticks.get(start_measure..=end_measure)?;
-    let (first_offset, start) = selected
-        .iter()
-        .enumerate()
-        .find_map(|(offset, tick)| tick.map(|tick| (offset, tick)))?;
-    let (last_offset, last_tick) = selected
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(offset, tick)| tick.map(|tick| (offset, tick)))?;
-    let end = last_tick.saturating_add(headers[start_measure + last_offset].length());
-    (end > start).then_some(MeasureLoop {
-        first_measure: start_measure + first_offset,
-        start_tick: start,
-        end_tick: end,
-    })
 }
 
 /// Bit for the given repetition in an alternative ending bitmask.
@@ -198,6 +279,28 @@ const fn repetition_bit(repetition: i8) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeat_restarts_tempo_and_time_includes_each_visit() {
+        let header = MeasureHeader {
+            start: QUARTER_TIME,
+            repeat_close: 1,
+            tempo: crate::parser::model::Tempo::new(120, None),
+            tempo_changes: vec![crate::parser::model::TempoChange {
+                offset: 3 * QUARTER_TIME,
+                bpm: 60,
+            }],
+            ..Default::default()
+        };
+        let timeline = PlaybackTimeline::new(&[header]);
+        let repeat = 5 * QUARTER_TIME;
+        assert_eq!(timeline.tempo_at(repeat - 1), Some(60));
+        assert_eq!(timeline.tempo_at(repeat), Some(120));
+        assert_eq!(timeline.time(repeat, 100), (2.5, 5.0));
+        assert_eq!(timeline.time(repeat + QUARTER_TIME, 50), (6.0, 10.0));
+        assert_eq!(timeline.time(u32::MAX, 100), (5.0, 5.0));
+        assert_eq!(timeline.tempo_changes(120).count(), 3);
+    }
+
     use super::*;
 
     fn make_header(start: u32, repeat_open: bool, repeat_close: i8) -> MeasureHeader {
@@ -545,10 +648,9 @@ mod tests {
         let headers: Vec<_> = (0..4)
             .map(|i| make_header(960 + measure_len * i, false, 0))
             .collect();
-        let order = compute_playback_order(&headers);
-        let first_ticks = first_occurrence_ticks(&headers, &order);
+        let timeline = PlaybackTimeline::new(&headers);
         assert_eq!(
-            measure_loop_tick_range(&headers, &first_ticks, 1, 2),
+            timeline.loop_range(1, 2),
             Some(MeasureLoop {
                 first_measure: 1,
                 start_tick: 960 + measure_len,
@@ -557,7 +659,7 @@ mod tests {
         );
         // last measure: ends with the song
         assert_eq!(
-            measure_loop_tick_range(&headers, &first_ticks, 3, 3),
+            timeline.loop_range(3, 3),
             Some(MeasureLoop {
                 first_measure: 3,
                 start_tick: 960 + measure_len * 3,
@@ -565,7 +667,7 @@ mod tests {
             })
         );
         // out of range
-        assert_eq!(measure_loop_tick_range(&headers, &first_ticks, 2, 4), None);
+        assert_eq!(timeline.loop_range(2, 4), None);
     }
 
     #[test]
@@ -588,11 +690,10 @@ mod tests {
             },
             make_header(960 + measure_len * 3, false, 0),
         ];
-        let order = compute_playback_order(&headers);
-        let first_ticks = first_occurrence_ticks(&headers, &order);
+        let timeline = PlaybackTimeline::new(&headers);
         // looping the first ending alone must not replay M0
         assert_eq!(
-            measure_loop_tick_range(&headers, &first_ticks, 1, 1),
+            timeline.loop_range(1, 1),
             Some(MeasureLoop {
                 first_measure: 1,
                 start_tick: 960 + measure_len,
@@ -623,14 +724,13 @@ mod tests {
             },
             make_header(960 + measure_len * 3, false, 0),
         ];
-        let order = compute_playback_order(&headers);
-        let first_ticks = first_occurrence_ticks(&headers, &order);
-        assert_eq!(first_ticks[2], None);
-        let m1 = first_ticks[1].unwrap();
-        let m3 = first_ticks[3].unwrap();
+        let timeline = PlaybackTimeline::new(&headers);
+        assert_eq!(timeline.measures[2].first_tick, None);
+        let m1 = timeline.measures[1].first_tick.unwrap();
+        let m3 = timeline.measures[3].first_tick.unwrap();
         // unplayed measure at the end: the loop stops after M1
         assert_eq!(
-            measure_loop_tick_range(&headers, &first_ticks, 1, 2),
+            timeline.loop_range(1, 2),
             Some(MeasureLoop {
                 first_measure: 1,
                 start_tick: m1,
@@ -640,7 +740,7 @@ mod tests {
         // unplayed measure at the start: the loop starts on M3, not on
         // the M1 tick it would borrow for seeking
         assert_eq!(
-            measure_loop_tick_range(&headers, &first_ticks, 2, 3),
+            timeline.loop_range(2, 3),
             Some(MeasureLoop {
                 first_measure: 3,
                 start_tick: m3,
@@ -648,6 +748,6 @@ mod tests {
             })
         );
         // nothing selected is ever played
-        assert_eq!(measure_loop_tick_range(&headers, &first_ticks, 2, 2), None);
+        assert_eq!(timeline.loop_range(2, 2), None);
     }
 }

@@ -1,14 +1,21 @@
 /// First tick of a song.
 pub const FIRST_TICK: u32 = 1;
 
+/// A metronome click never competes with the last file track for an ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventSource {
+    Track(u8),
+    Metronome,
+    Global,
+}
+
 /// A MIDI event.
 /// Try to keep this struct as small as possible because there will be a lot of them.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct MidiEvent {
     pub tick: u32,
     pub event: MidiEventType,
-    /// `None` for info events (tempo changes), which belong to no track.
-    pub track: Option<u8>,
+    pub source: EventSource,
 }
 
 impl MidiEvent {
@@ -25,7 +32,7 @@ impl MidiEvent {
 
     pub const fn new_note_on(
         tick: u32,
-        track: usize,
+        source: EventSource,
         key: i32,
         velocity: i16,
         channel: i32,
@@ -33,15 +40,15 @@ impl MidiEvent {
         Self {
             tick,
             event: MidiEventType::NoteOn(channel, key, velocity),
-            track: Some(track as u8),
+            source,
         }
     }
 
-    pub const fn new_note_off(tick: u32, track: usize, key: i32, channel: i32) -> Self {
+    pub const fn new_note_off(tick: u32, source: EventSource, key: i32, channel: i32) -> Self {
         Self {
             tick,
             event: MidiEventType::NoteOff(channel, key),
-            track: Some(track as u8),
+            source,
         }
     }
 
@@ -49,13 +56,13 @@ impl MidiEvent {
         Self {
             tick,
             event: MidiEventType::TempoChange(tempo),
-            track: None,
+            source: EventSource::Global,
         }
     }
 
     pub const fn new_midi_message(
         tick: u32,
-        track: usize,
+        source: EventSource,
         channel: i32,
         command: i32,
         data1: i32,
@@ -64,7 +71,7 @@ impl MidiEvent {
         Self {
             tick,
             event: MidiEventType::MidiMessage(channel, command, data1, data2),
-            track: Some(track as u8),
+            source,
         }
     }
 }

@@ -12,14 +12,14 @@ use crate::parser::gp67::document::{
 };
 use crate::parser::gp67::document_reader::{GpifVersion, read_document};
 use crate::parser::gp67::file_system::GpxFileSystem;
-use crate::parser::song_parser::{
+use crate::parser::model::{
     BEND_EFFECT_MAX_POSITION_LENGTH, Beat, BeatEffects, BeatStroke, BeatStrokeDirection,
     BendEffect, BendPoint, Chord, DEFAULT_BANK, DEFAULT_PERCUSSION_BANK, DEFAULT_VELOCITY,
     DURATION_SIXTEENTH, DURATION_SIXTY_FOURTH, DURATION_THIRTY_SECOND, Duration, GP_BEND_SEMITONE,
-    GpVersion, GraceEffect, GraceEffectTransition, HarmonicEffect, HarmonicType, KeySignature,
-    MAX_VOICES, Marker, Measure, MeasureHeader, MidiChannel, NATURAL_FREQUENCIES, Note, NoteEffect,
-    NoteType, QUARTER, QUARTER_TIME, SEMITONE_LENGTH, SlapEffect, SlideType, Song, SongInfo, Tempo,
-    TimeSignature, Track, TremoloBarEffect, TremoloPickingEffect, TrillEffect, TripletFeel, Voice,
+    GpVersion, GraceEffect, GraceEffectTransition, HarmonicEffect, KeySignature, MAX_VOICES,
+    Marker, Measure, MeasureHeader, MidiChannel, NATURAL_FREQUENCIES, Note, NoteEffect, NoteType,
+    QUARTER, QUARTER_TIME, SEMITONE_LENGTH, SlapEffect, SlideType, Song, SongInfo, Tempo,
+    TempoChange, Track, TremoloBarEffect, TremoloPickingEffect, TrillEffect, TripletFeel, Voice,
     convert_velocity, round_half_up,
 };
 
@@ -33,8 +33,7 @@ const TREMOLO_BAR_MAX_VALUE: i8 = 12;
 const BRUSH_STROKE_VALUE: u16 = DURATION_THIRTY_SECOND as u16;
 
 /// `(midi_value, element, variation)` drum-kit lookup, from Tuxguitar's `GPXDrumkit`.
-const DRUMKITS: [(i32, i32, i32); 21] = [
-    (36, 0, 0),
+const DRUMKITS: [(i32, i32, i32); 20] = [
     (36, 0, 0),
     (37, 1, 2),
     (38, 1, 0),
@@ -206,12 +205,38 @@ fn build_strings(tuning_pitches: Option<&[i32]>, is_percussion: bool) -> Vec<(i3
 /// Walk the master bars, appending a measure header and one measure per track.
 fn build_measures(doc: &GpxDocument, song: &mut Song, tracks: &mut [Track]) {
     let mut start = QUARTER_TIME;
+    let mut tempo = song.tempo.value;
+    let mut changes: Vec<_> = doc.tempos.iter().collect();
+    changes.sort_by(|a, b| {
+        a.bar_id
+            .cmp(&b.bar_id)
+            .then_with(|| a.position.total_cmp(&b.position))
+    });
+    let mut changes = changes.into_iter().peekable();
 
     for (index, mbar) in doc.master_bars.iter().enumerate() {
-        let header = build_measure_header(doc, mbar, index, start);
+        let mut header = build_measure_header(mbar, start);
+        header.tempo.value = tempo;
         let length = header.length();
-        let time_signature = header.time_signature.clone();
-        let key_signature = header.key_signature;
+        while let Some(change) = changes.next_if(|change| change.bar_id == index) {
+            tempo = change.bpm;
+            let offset = (change.position * f64::from(length)).round() as u32;
+            if offset == 0 {
+                header.tempo.value = tempo;
+            } else if offset < length {
+                if let Some(last) = header
+                    .tempo_changes
+                    .last_mut()
+                    .filter(|last| last.offset == offset)
+                {
+                    last.bpm = tempo;
+                } else {
+                    header
+                        .tempo_changes
+                        .push(TempoChange { offset, bpm: tempo });
+                }
+            }
+        }
         song.measure_headers.push(header);
 
         for (track_index, track) in tracks.iter_mut().enumerate() {
@@ -221,10 +246,6 @@ fn build_measures(doc: &GpxDocument, song: &mut Song, tracks: &mut [Track]) {
                 .iter()
                 .any(|c| c.channel_id == track.channel_id && c.is_percussion());
             let mut measure = Measure {
-                header_index: index,
-                track_index,
-                time_signature: time_signature.clone(),
-                key_signature,
                 voices: Vec::with_capacity(MAX_VOICES as usize),
             };
 
@@ -239,7 +260,7 @@ fn build_measures(doc: &GpxDocument, song: &mut Song, tracks: &mut [Track]) {
                     .map_or(&[], |t| t.chords.as_slice()),
             };
             for voice_slot in 0..MAX_VOICES as usize {
-                let voice = build_voice(doc, &context, gp_bar, voice_slot, index, start);
+                let voice = build_voice(doc, &context, gp_bar, voice_slot, start);
                 measure.voices.push(voice);
             }
 
@@ -254,16 +275,12 @@ fn build_measures(doc: &GpxDocument, song: &mut Song, tracks: &mut [Track]) {
     }
 }
 
-fn build_measure_header(
-    doc: &GpxDocument,
-    mbar: &GpxMasterBar,
-    index: usize,
-    start: u32,
-) -> MeasureHeader {
+fn build_measure_header(mbar: &GpxMasterBar, start: u32) -> MeasureHeader {
     let mut header = MeasureHeader {
         start,
         repeat_open: mbar.repeat_start,
-        repeat_close: mbar.repeat_count as i8,
+        repeat_close: mbar.repeat_count,
+        time_signature: mbar.time.clone(),
         triplet_feel: triplet_feel_of(mbar),
         key_signature: key_signature_of(mbar),
         ..Default::default()
@@ -272,37 +289,11 @@ fn build_measure_header(
     if let Some(endings) = &mbar.alternate_endings {
         let mut mask = 0u8;
         for &ending in endings {
-            if ending >= 1 {
+            if (1..=8).contains(&ending) {
                 mask |= 1 << (ending - 1);
             }
         }
         header.repeat_alternative = mask;
-    }
-
-    if let Some(time) = &mbar.time
-        && time.len() == 2
-    {
-        header.time_signature = TimeSignature {
-            numerator: time[0] as u8,
-            denominator: Duration {
-                value: time[1] as u16,
-                ..Default::default()
-            },
-        };
-    }
-
-    if let Some(automation) = doc.automation("Tempo", index as i32)
-        && automation.value.len() == 2
-    {
-        let mut tempo = automation.value[0];
-        match automation.value[1] {
-            1 => tempo /= 2,
-            3 => tempo += tempo / 2,
-            4 => tempo *= 2,
-            5 => tempo += tempo * 2,
-            _ => {}
-        }
-        header.tempo.value = tempo.max(1) as u32;
     }
 
     if let Some(text) = &mbar.marker_text
@@ -383,13 +374,9 @@ fn build_voice(
     context: &TrackContext,
     gp_bar: Option<&GpxBar>,
     voice_slot: usize,
-    measure_index: usize,
     measure_start: u32,
 ) -> Voice {
-    let mut voice = Voice {
-        measure_index: measure_index as i16,
-        beats: Vec::new(),
-    };
+    let mut voice = Voice { beats: Vec::new() };
 
     let gp_voice = gp_bar
         .and_then(|bar| bar.voice_ids.get(voice_slot))
@@ -496,8 +483,10 @@ fn rhythm_to_duration(rhythm: Option<&GpxRhythm>) -> Duration {
     if let Some(rhythm) = rhythm {
         duration.dotted = rhythm.augmentation_dot_count == 1;
         duration.double_dotted = rhythm.augmentation_dot_count == 2;
-        duration.tuplet_enters = rhythm.primary_tuplet_num.max(1) as u8;
-        duration.tuplet_times = rhythm.primary_tuplet_den.max(1) as u8;
+        if let Some((enters, times)) = rhythm.primary_tuplet {
+            duration.tuplet_enters = enters;
+            duration.tuplet_times = times;
+        }
         duration.value = match rhythm.note_value.as_deref() {
             Some("Whole") => 1,
             Some("Half") => 2,
@@ -540,7 +529,6 @@ fn chord_of(chords: &[GpxChord], gp_beat: &GpxBeat) -> Option<Chord> {
         name: gp_chord.name.clone().unwrap_or_default(),
         first_fret: gp_chord.base_fret.map(|f| f as u32),
         strings: vec![-1; string_count],
-        ..Default::default()
     };
     for (i, fret) in gp_chord.frets.iter().enumerate() {
         if let Some(value) = fret {
@@ -748,20 +736,20 @@ fn tremolo_picking_of(gp_beat: &GpxBeat) -> Option<TremoloPickingEffect> {
 }
 
 fn harmonic_of(gp_note: &GpxNote) -> Option<HarmonicEffect> {
-    let kind = match gp_note.harmonic_type? {
-        GpxHarmonicType::Natural => HarmonicType::Natural,
-        GpxHarmonicType::Artificial => HarmonicType::Artificial,
-        GpxHarmonicType::Pinch => HarmonicType::Pinch,
+    let interval = || {
+        NATURAL_FREQUENCIES
+            .iter()
+            .position(|(fret, _)| *fret == gp_note.harmonic_fret)
+            .unwrap_or(0)
     };
-    // map the harmonic fret onto the frequency table, like TuxGuitar
-    let data = NATURAL_FREQUENCIES
-        .iter()
-        .position(|(fret, _)| *fret == gp_note.harmonic_fret)
-        .unwrap_or(0);
-    Some(HarmonicEffect {
-        kind,
-        data,
-        ..Default::default()
+    Some(match gp_note.harmonic_type? {
+        GpxHarmonicType::Natural => HarmonicEffect::Natural,
+        GpxHarmonicType::Artificial => HarmonicEffect::Artificial {
+            interval: interval(),
+        },
+        GpxHarmonicType::Pinch => HarmonicEffect::Pinch {
+            interval: interval(),
+        },
     })
 }
 
@@ -926,6 +914,24 @@ fn fix_first_measure_start_positions(measure: &mut Measure, measure_start: u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tempo_automation_is_ordered_within_each_measure_and_carried_forward() {
+        let xml = br"<GPIF><MasterTrack><Automations>
+          <Automation><Type>Tempo</Type><Bar>0</Bar><Position>0.75</Position><Value>50 2</Value></Automation>
+          <Automation><Type>Tempo</Type><Bar>0</Bar><Position>0</Position><Value>120   2</Value></Automation>
+          <Automation><Type>Tempo</Type><Bar>0</Bar><Position>0.5</Position><Value>90 2</Value></Automation>
+        </Automations></MasterTrack>
+        <MasterBars><MasterBar><Time>4/4</Time></MasterBar><MasterBar/></MasterBars></GPIF>";
+        let song = build_from_gpif(xml, GpifVersion::Gp7, GpVersion::GP7).unwrap();
+        let first = &song.measure_headers[0];
+        assert_eq!(song.tempo.value, 120);
+        assert_eq!(first.tempo_at(first.start + 2 * QUARTER_TIME - 1), 120);
+        assert_eq!(first.tempo_at(first.start + 2 * QUARTER_TIME), 90);
+        assert_eq!(first.tempo_at(first.start + 3 * QUARTER_TIME), 50);
+        assert_eq!(song.measure_headers[1].tempo.value, 50);
+    }
+
     use crate::parser::gp67::document::GpxTrack;
 
     fn drum_strings() -> Vec<(i32, i32)> {
@@ -1085,7 +1091,10 @@ mod tests {
             harmonic_type: Some(GpxHarmonicType::Artificial),
             ..Default::default()
         };
-        assert_eq!(harmonic_of(&note).unwrap().kind, HarmonicType::Artificial);
+        assert_eq!(
+            harmonic_of(&note),
+            Some(HarmonicEffect::Artificial { interval: 0 })
+        );
         assert!(harmonic_of(&GpxNote::default()).is_none());
     }
 

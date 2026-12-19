@@ -1,8 +1,10 @@
+mod annotations;
 mod beat;
 mod canvas_measure;
 mod chord;
 mod columns;
 mod effects;
+mod geometry;
 mod layout;
 mod rhythm;
 mod staff;

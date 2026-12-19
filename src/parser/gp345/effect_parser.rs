@@ -26,77 +26,41 @@ pub fn parse_chord(
     version: GpVersion,
 ) -> impl FnMut(&[u8]) -> IResult<&[u8], Chord> {
     move |i| {
-        log::debug!("Parsing chords for {string_count} strings");
-        let mut i = i;
+        let (i, header) = parse_u8(i)?;
+        let simple = header & 1 == 0;
+        // Name encoding, number of stored frets and trailing diagram data
+        // vary by version. Always consume all frets, even on shorter necks.
+        let (i, name, frets, trailer) = match (simple, version) {
+            (true, _) => {
+                let (i, name) = parse_int_byte_sized_string(i)?;
+                (i, name, 6, 0)
+            }
+            (_, GpVersion::GP3) => {
+                let (i, name) = parse_byte_size_string(34)(skip(i, 25))?;
+                (i, name, 6, 36)
+            }
+            _ => {
+                let (i, name) = parse_byte_size_string(21)(skip(i, 16))?;
+                (skip(i, 4), name, 7, 32)
+            }
+        };
+        let (mut i, first_fret) = parse_int(i)?;
         let mut chord = Chord {
+            name,
+            first_fret: Some(first_fret as u32),
             strings: vec![-1; string_count.into()],
             ..Default::default()
         };
-        let (inner, chord_gp4_header) = parse_u8(i)?;
-        i = inner;
-
-        // chord header defines the version as well
-        if (chord_gp4_header & 0x01) == 0 {
-            log::debug!("Parsing simple chord");
-            let (inner, chord_name) = parse_int_byte_sized_string(i)?;
-            log::debug!("Chord name {chord_name}");
-            i = inner;
-            chord.name = chord_name;
-            let (inner, first_fret) = parse_int(i)?;
-            i = inner;
-            log::debug!("Chord first fret {first_fret}");
-            chord.first_fret = Some(first_fret as u32);
-            if first_fret != 0 {
-                for c in 0..6 {
-                    let (inner, fret) = parse_int(i)?;
-                    if c < string_count {
-                        chord.strings[c as usize] = fret as i8;
-                    }
-                    i = inner;
+        if !simple || first_fret != 0 {
+            for index in 0..frets {
+                let (rest, fret) = parse_int(i)?;
+                i = rest;
+                if let Some(string) = chord.strings.get_mut(index) {
+                    *string = fret as i8;
                 }
             }
-        } else if version == GpVersion::GP3 {
-            log::debug!("Parsing diagram style chord (GP3)");
-            i = skip(i, 25);
-            let (inner, chord_name) = parse_byte_size_string(34)(i)?;
-            i = inner;
-            log::debug!("Chord name {chord_name}");
-            chord.name = chord_name;
-            let (inner, first_fret) = parse_int(i)?;
-            i = inner;
-            log::debug!("Chord first fret {first_fret}");
-            chord.first_fret = Some(first_fret as u32);
-            for c in 0..6 {
-                let (inner, fret) = parse_int(i)?;
-                i = inner;
-                log::debug!("Chord fret {c}:{fret}");
-                if c < string_count {
-                    chord.strings[c as usize] = fret as i8;
-                }
-            }
-            i = skip(i, 36);
-        } else {
-            log::debug!("Parsing diagram style chord");
-            i = skip(i, 16);
-            let (inner, chord_name) = parse_byte_size_string(21)(i)?;
-            i = inner;
-            log::debug!("Chord name {chord_name}");
-            chord.name = chord_name;
-            i = skip(i, 4);
-            let (inner, first_fret) = parse_int(i)?;
-            i = inner;
-            log::debug!("Chord first fret {first_fret}");
-            chord.first_fret = Some(first_fret as u32);
-            for c in 0..7 {
-                let (inner, fret) = parse_int(i)?;
-                i = inner;
-                log::debug!("Chord fret {c}:{fret}");
-                if c < string_count {
-                    chord.strings[c as usize] = fret as i8;
-                }
-            }
-            i = skip(i, 32);
         }
+        let i = skip(i, trailer);
         Ok((i, chord))
     }
 }
@@ -106,42 +70,11 @@ pub fn parse_note_effects(
     version: GpVersion,
 ) -> impl FnMut(&[u8]) -> IResult<&[u8], ()> + '_ {
     move |i| {
-        log::debug!("Parsing note effects");
-        let mut i = i;
-
-        // GP3 stores note effects in a single flags byte with a reduced feature set.
-        if version == GpVersion::GP3 {
-            let (inner, flags) = parse_u8(i)?;
-            i = inner;
-            note.effect.hammer = (flags & 0x02) != 0;
-            note.effect.let_ring = (flags & 0x08) != 0;
-            // GP3 slide is a plain boolean; map it to a shift slide.
-            if (flags & 0x04) != 0 {
-                note.effect.slide = Some(SlideType::ShiftSlideTo);
-            }
-            if (flags & 0x01) != 0 {
-                let (inner, bend_effect) = parse_bend_effect(i)?;
-                i = inner;
-                if !bend_effect.points.is_empty() {
-                    note.effect.bend = Some(bend_effect);
-                }
-            }
-            if (flags & 0x10) != 0 {
-                let (inner, grace_effect) = parse_grace_effect(version)(i)?;
-                i = inner;
-                note.effect.grace = Some(grace_effect);
-            }
-            return Ok((i, ()));
-        }
-
-        let (inner, (flags1, flags2)) = (parse_u8, parse_u8).parse(i)?;
-        i = inner;
-        note.effect.hammer = (flags1 & 0x02) == 0x02;
-        note.effect.let_ring = (flags1 & 0x08) == 0x08;
-
-        note.effect.staccato = (flags2 & 0x01) == 0x01;
-        note.effect.palm_mute = (flags2 & 0x02) == 0x02;
-        note.effect.vibrato = (flags2 & 0x40) == 0x40 || note.effect.vibrato;
+        let (i, flags1) = parse_u8(i)?;
+        let (mut i, flags2) =
+            nom::combinator::cond(version != GpVersion::GP3, parse_u8).parse(i)?;
+        note.effect.hammer = flags1 & 0x02 != 0;
+        note.effect.let_ring = flags1 & 0x08 != 0;
 
         if (flags1 & 0x01) != 0 {
             let (inner, bend_effect) = parse_bend_effect(i)?;
@@ -156,6 +89,17 @@ pub fn parse_note_effects(
             i = inner;
             note.effect.grace = Some(grace_effect);
         }
+
+        let Some(flags2) = flags2 else {
+            // GP3 stores a boolean slide in the first byte.
+            if flags1 & 0x04 != 0 {
+                note.effect.slide = Some(SlideType::ShiftSlideTo);
+            }
+            return Ok((i, ()));
+        };
+        note.effect.staccato = flags2 & 0x01 != 0;
+        note.effect.palm_mute = flags2 & 0x02 != 0;
+        note.effect.vibrato |= flags2 & 0x40 != 0;
 
         if (flags2 & 0x04) != 0 {
             let (inner, tremolo_picking) = parse_tremolo_picking(i)?;
@@ -205,50 +149,41 @@ pub fn parse_harmonic_effect(
 ) -> impl FnMut(&[u8]) -> IResult<&[u8], Option<HarmonicEffect>> {
     move |i| {
         let mut i = i;
-        let mut he = HarmonicEffect::default();
         let (inner, harmonic_type) = parse_i8(i)?;
         i = inner;
-        log::debug!("Parsing harmonic effect {harmonic_type}");
-        match harmonic_type {
-            1 => he.kind = HarmonicType::Natural,
-            2 => {
-                he.kind = HarmonicType::Artificial;
-                if version >= GpVersion::GP5 {
-                    let (inner, (semitone, accidental, octave)) =
-                        (parse_u8, parse_i8, parse_u8).parse(i)?;
-                    i = inner;
-                    he.pitch = Some(PitchClass::from(semitone as i8, Some(accidental), None));
-                    he.octave = Some(Octave::get_octave(octave));
+        let harmonic = match harmonic_type {
+            1 => HarmonicEffect::Natural,
+            2 if version >= GpVersion::GP5 => {
+                let (inner, (semitone, accidental, octave)) =
+                    (parse_u8, parse_i8, parse_u8).parse(i)?;
+                i = inner;
+                HarmonicEffect::ArtificialPitch {
+                    pitch: PitchClass::new(semitone as i8, Some(accidental)),
+                    octave: Octave::get_octave(octave),
                 }
             }
+            2 => HarmonicEffect::Artificial { interval: 0 },
             3 => {
-                he.kind = HarmonicType::Tapped;
-                if version >= GpVersion::GP5 {
-                    let (inner, fret) = parse_u8(i)?;
-                    i = inner;
-                    he.right_hand_fret = Some(fret as i8);
-                }
+                let (inner, right_hand_fret) =
+                    nom::combinator::cond(version >= GpVersion::GP5, parse_u8).parse(i)?;
+                i = inner;
+                HarmonicEffect::Tapped { right_hand_fret }
             }
-            4 => he.kind = HarmonicType::Pinch,
-            5 => he.kind = HarmonicType::Semi,
-            // pre-GP5 artificial harmonic variants, with the key offset
-            // TuxGuitar assigns them (+24, +19 and +12 respectively)
-            15 if version < GpVersion::GP5 => {
-                he.kind = HarmonicType::Artificial;
-                he.data = 2;
-            }
-            17 if version < GpVersion::GP5 => {
-                he.kind = HarmonicType::Artificial;
-                he.data = 3;
-            }
-            22 if version < GpVersion::GP5 => he.kind = HarmonicType::Artificial,
-            // like TuxGuitar, unknown types drop the harmonic
+            4 => HarmonicEffect::Pinch { interval: 0 },
+            5 => HarmonicEffect::Semi,
+            15 | 17 | 22 if version < GpVersion::GP5 => HarmonicEffect::Artificial {
+                interval: match harmonic_type {
+                    15 => 2,
+                    17 => 3,
+                    _ => 0,
+                },
+            },
             x => {
                 log::warn!("Unknown harmonic type {x}");
                 return Ok((i, None));
             }
         };
-        Ok((i, Some(he)))
+        Ok((i, Some(harmonic)))
     }
 }
 
@@ -432,13 +367,10 @@ fn parse_gp3_beat_effects<'a>(
     }
 
     if flags & 0x04 != 0 {
-        note_effect.harmonic = Some(HarmonicEffect::default()); // natural
+        note_effect.harmonic = Some(HarmonicEffect::Natural);
     }
     if flags & 0x08 != 0 {
-        note_effect.harmonic = Some(HarmonicEffect {
-            kind: HarmonicType::Artificial,
-            ..Default::default()
-        });
+        note_effect.harmonic = Some(HarmonicEffect::Artificial { interval: 0 });
     }
     Ok((i, ()))
 }
@@ -454,25 +386,23 @@ const fn slap_effect(value: u8) -> SlapEffect {
 }
 
 pub fn parse_bend_effect(i: &[u8]) -> IResult<&[u8], BendEffect> {
-    log::debug!("Parsing bend effect");
-    let mut i = skip(i, 5);
-    let mut bend_effect = BendEffect::default();
-    let (inner, num_points) = parse_int(i)?;
-    i = inner;
-    for _ in 0..num_points {
-        let (inner, (bend_position, bend_value, _vibrato)) =
-            (parse_int, parse_int, parse_i8).parse(i)?;
-        i = inner;
+    let (i, points) = parse_curve(i, |value| value * SEMITONE_LENGTH / GP_BEND_SEMITONE)?;
+    Ok((i, BendEffect { points }))
+}
 
-        let point_position =
-            bend_position as f32 * BEND_EFFECT_MAX_POSITION_LENGTH / GP_BEND_POSITION;
-        let point_value = bend_value as f32 * SEMITONE_LENGTH / GP_BEND_SEMITONE;
-        bend_effect.points.push(BendPoint {
-            position: point_position.round() as u8,
-            value: round_half_up(point_value) as i8,
+fn parse_curve(i: &[u8], scale: impl Fn(f32) -> f32) -> IResult<&[u8], Vec<BendPoint>> {
+    let (mut i, num_points) = parse_int(skip(i, 5))?;
+    let mut points = Vec::new();
+    for _ in 0..num_points {
+        let (rest, (position, value, _vibrato)) = (parse_int, parse_int, parse_i8).parse(i)?;
+        i = rest;
+        points.push(BendPoint {
+            position: (position as f32 * BEND_EFFECT_MAX_POSITION_LENGTH / GP_BEND_POSITION).round()
+                as u8,
+            value: round_half_up(scale(value as f32)) as i8,
         });
     }
-    Ok((i, bend_effect))
+    Ok((i, points))
 }
 
 /// GP3 stores a tremolo bar as a single dip value from which a 3-point
@@ -497,23 +427,8 @@ pub fn parse_tremolo_bar_gp3(i: &[u8]) -> IResult<&[u8], TremoloBarEffect> {
 }
 
 pub fn parse_tremolo_bar(i: &[u8]) -> IResult<&[u8], TremoloBarEffect> {
-    log::debug!("Parsing tremolo bar");
-    let mut i = skip(i, 5);
-    let mut tremolo_bar_effect = TremoloBarEffect::default();
-    let (inner, num_points) = parse_int(i)?;
-    i = inner;
-    for _ in 0..num_points {
-        let (inner, (position, value, _vibrato)) = (parse_int, parse_int, parse_i8).parse(i)?;
-        i = inner;
-
-        let point_position = position as f32 * BEND_EFFECT_MAX_POSITION_LENGTH / GP_BEND_POSITION;
-        let point_value = value as f32 / (GP_BEND_SEMITONE * 2.0);
-        tremolo_bar_effect.points.push(BendPoint {
-            position: point_position.round() as u8,
-            value: round_half_up(point_value) as i8,
-        });
-    }
-    Ok((i, tremolo_bar_effect))
+    let (i, points) = parse_curve(i, |value| value / (GP_BEND_SEMITONE * 2.0))?;
+    Ok((i, TremoloBarEffect { points }))
 }
 
 #[cfg(test)]
@@ -573,10 +488,31 @@ mod tests {
     }
 
     #[test]
+    fn gp5_harmonic_parameters_belong_to_their_variant() {
+        let mut parse = parse_harmonic_effect(GpVersion::GP5);
+        let (rest, artificial) = parse(&[2, 11, 255, 1, 3, 14]).unwrap();
+        assert_eq!(
+            artificial,
+            Some(HarmonicEffect::ArtificialPitch {
+                pitch: PitchClass::new(11, Some(-1)),
+                octave: Octave::get_octave(1)
+            })
+        );
+        let (rest, tapped) = parse(rest).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(
+            tapped,
+            Some(HarmonicEffect::Tapped {
+                right_hand_fret: Some(14)
+            })
+        );
+    }
+
+    #[test]
     fn the_gp4_artificial_harmonics_are_unknown_to_gp5() {
         for kind in [15, 17, 22] {
             let (_, gp4) = parse_harmonic_effect(GpVersion::GP4)(&[kind]).unwrap();
-            assert_eq!(gp4.map(|h| h.kind), Some(HarmonicType::Artificial));
+            assert!(matches!(gp4, Some(HarmonicEffect::Artificial { .. })));
             let (_, gp5) = parse_harmonic_effect(GpVersion::GP5)(&[kind]).unwrap();
             assert_eq!(gp5, None, "type {kind}");
         }

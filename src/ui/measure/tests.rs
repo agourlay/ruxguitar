@@ -1,13 +1,12 @@
 mod rendering;
 
-use super::beat::{
-    Annotation, beat_annotations, multiple_bend_conflicts, next_note_on_string, note_value,
-    tied_from_note_x,
-};
+use super::annotations::{Annotation, beat_annotations};
+use super::beat::{multiple_bend_conflicts, next_note_on_string, note_value, tied_from_note_x};
+use super::canvas_measure::CanvasMeasure;
 use super::canvas_measure::shows_key_signature;
-use super::canvas_measure::{CanvasMeasure, beat_x_positions};
 use super::chord::has_diagram;
 use super::columns::{column_annotations, column_at_tick, measure_columns, separated_drum_rows};
+use super::geometry::column_edges;
 use super::layout::{
     BEAT_LENGTH, DURATION_WIDTHS, LABEL_CHAR_WIDTH, LABEL_GAP, LABEL_MAX_EXTRA,
     MEASURE_NOTES_PADDING, MIN_BEAT_WIDTH, ROW_CHORD, ROW_EFFECT_LINE, ROW_LYRIC, ROW_MARKER,
@@ -18,10 +17,10 @@ use super::rhythm::{
     MAX_BEAMS, beam_leans_right, beam_runs, division_length, is_rest, stem_beams, tuplet_runs,
 };
 use super::staff::{BarEnd, BarStart, CANVAS_MARGIN, focus_box_top};
-use crate::parser::song_parser::{
+use crate::parser::model::{
     Beat, Chord, Duration, KeySignature, MeasureHeader, Note, NoteEffect, QUARTER_TIME, SlideType,
 };
-use crate::parser::song_parser::{
+use crate::parser::model::{
     BeatEffects, BendEffect, BendPoint, GraceEffect, Measure, NoteType, QUARTER, Song, Track,
     TremoloBarEffect, TrillEffect, Voice,
 };
@@ -559,11 +558,7 @@ fn one_measure_song(beats: Vec<Beat>) -> Rc<Song> {
         tracks: vec![Track {
             strings: (1..=6).map(|string| (string, 40)).collect(),
             measures: vec![Measure {
-                voices: vec![Voice {
-                    measure_index: 0,
-                    beats,
-                }],
-                ..Default::default()
+                voices: vec![Voice { beats }],
             }],
             ..Default::default()
         }],
@@ -574,6 +569,25 @@ fn one_measure_song(beats: Vec<Beat>) -> Rc<Song> {
 
 fn four_quarters() -> Vec<Beat> {
     (0..4).map(|_| beat_with(vec![note_on(1, 0)])).collect()
+}
+
+#[test]
+fn painted_boundaries_and_hit_testing_agree_with_repeats_and_a_time_signature() {
+    let song = one_measure_song(four_quarters());
+    let measure = &song.tracks[0].measures[0];
+    let header = MeasureHeader {
+        repeat_open: true,
+        repeat_close: 1,
+        ..Default::default()
+    };
+    let geometry = super::geometry::MeasureGeometry::new(measure, &header, true, &[]);
+    for width in [geometry.width(), geometry.width() * 1.75] {
+        let layout = geometry.scaled(width);
+        for (index, edges) in layout.edges.windows(2).enumerate() {
+            assert_eq!(geometry.beat_at_x(edges[0], width), index);
+            assert_eq!(geometry.beat_at_x(edges[1] - 0.01, width), index);
+        }
+    }
 }
 
 #[test]
@@ -632,7 +646,14 @@ fn a_plain_measure_needs_no_row_above_the_staff() {
     let song = one_measure_song(four_quarters());
     let header = &song.measure_headers[0];
     let measure = &song.tracks[0].measures[0];
-    let rows = RowSpacing::for_measure(measure, header, false, false, false);
+    let rows = RowSpacing::for_measure(
+        measure,
+        &measure_columns(measure),
+        header,
+        false,
+        false,
+        false,
+    );
     assert_eq!(
         rows.first_string_y(),
         RowSpacing::default().first_string_y()
@@ -648,7 +669,14 @@ fn each_annotation_claims_its_row() {
     let song = one_measure_song(beats);
     let header = &song.measure_headers[0];
     let measure = &song.tracks[0].measures[0];
-    let rows = RowSpacing::for_measure(measure, header, true, false, true);
+    let rows = RowSpacing::for_measure(
+        measure,
+        &measure_columns(measure),
+        header,
+        true,
+        false,
+        true,
+    );
     assert_eq!(rows.marker, ROW_MARKER);
     assert_eq!(rows.chord, ROW_CHORD);
     assert_eq!(rows.lyric, ROW_LYRIC);
@@ -792,10 +820,10 @@ fn bends_moving_apart_label_none() {
 #[test]
 fn beats_follow_each_other_at_their_scaled_widths() {
     assert_eq!(
-        beat_x_positions(20.0, &[10.0, 30.0, 20.0], 2.0),
-        [20.0, 40.0, 100.0]
+        column_edges(20.0, &[10.0, 30.0, 20.0], 2.0),
+        [20.0, 40.0, 100.0, 140.0]
     );
-    assert!(beat_x_positions(20.0, &[], 1.0).is_empty());
+    assert_eq!(column_edges(20.0, &[], 1.0), [20.0]);
 }
 
 /// A song of one measure holding two voices.
@@ -804,17 +832,7 @@ fn two_voice_song(first: Vec<Beat>, second: Vec<Beat>) -> Rc<Song> {
         tracks: vec![Track {
             strings: (1..=6).map(|string| (string, 40)).collect(),
             measures: vec![Measure {
-                voices: vec![
-                    Voice {
-                        measure_index: 0,
-                        beats: first,
-                    },
-                    Voice {
-                        measure_index: 0,
-                        beats: second,
-                    },
-                ],
-                ..Default::default()
+                voices: vec![Voice { beats: first }, Voice { beats: second }],
             }],
             ..Default::default()
         }],
@@ -924,7 +942,14 @@ fn the_second_voice_gets_its_rhythm_band() {
     let double = two_voice_song(run_of(&[1]), run_of(&[4, 4, 4, 4]));
     let header = MeasureHeader::default();
     let rows = |song: &Rc<Song>| {
-        RowSpacing::for_measure(&song.tracks[0].measures[0], &header, false, false, false)
+        RowSpacing::for_measure(
+            &song.tracks[0].measures[0],
+            &measure_columns(&song.tracks[0].measures[0]),
+            &header,
+            false,
+            false,
+            false,
+        )
     };
     assert_eq!(rows(&single).second_rhythm, 0.0);
     assert_eq!(rows(&double).second_rhythm, SECOND_RHYTHM_BAND);
@@ -947,7 +972,14 @@ fn an_effect_shared_by_both_voices_takes_one_line() {
         column_annotations(measure, &columns[0]),
         [Annotation::Text("P.M")]
     );
-    let rows = RowSpacing::for_measure(measure, &MeasureHeader::default(), false, false, false);
+    let rows = RowSpacing::for_measure(
+        measure,
+        &measure_columns(measure),
+        &MeasureHeader::default(),
+        false,
+        false,
+        false,
+    );
     assert_eq!(rows.effects, ROW_EFFECT_LINE);
 }
 

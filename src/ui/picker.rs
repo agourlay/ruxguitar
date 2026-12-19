@@ -1,8 +1,6 @@
 use std::path::PathBuf;
 
-/// File extensions supported by the parser; used by both the dialog filter
-/// and the validation of files loaded directly (CLI argument, drag and drop).
-const SUPPORTED_EXTENSIONS: [&str; 6] = ["gp5", "gp4", "gp3", "gpx", "gp", "gtp"];
+use crate::parser::SUPPORTED_EXTENSIONS;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum FilePickerError {
@@ -12,10 +10,14 @@ pub enum FilePickerError {
     IoError(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct TabFile {
+    pub contents: Vec<u8>,
+    pub path: PathBuf,
+}
+
 /// Opens a file dialog and returns the content of the picked file.
-pub async fn open_file_dialog(
-    picker_folder: Option<PathBuf>,
-) -> Result<(Vec<u8>, Option<PathBuf>, String, PathBuf), FilePickerError> {
+pub async fn open_file_dialog(picker_folder: Option<PathBuf>) -> Result<TabFile, FilePickerError> {
     let mut picker = rfd::AsyncFileDialog::new()
         .add_filter("Guitar Pro files", &SUPPORTED_EXTENSIONS)
         .set_title("Select a Guitar Pro file");
@@ -34,9 +36,7 @@ pub async fn open_file_dialog(
 /// Loads the content of a file at the given path.
 ///
 /// Return the content of the file and its name.
-pub async fn load_file(
-    path: impl Into<PathBuf>,
-) -> Result<(Vec<u8>, Option<PathBuf>, String, PathBuf), FilePickerError> {
+pub async fn load_file(path: impl Into<PathBuf>) -> Result<TabFile, FilePickerError> {
     let path = path.into();
     let tab_path = std::fs::canonicalize(&path).unwrap_or(path);
     let file_extension = tab_path
@@ -49,19 +49,12 @@ pub async fn load_file(
             "Unsupported file extension: {file_extension}"
         )));
     }
-    let file_name = tab_path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .map(ToString::to_string)
-        .unwrap_or_default();
-    let parent_folder = tab_path.parent().and_then(|parent| {
-        // make sure relative path from CLI is returned as absolute path
-        let absolute_path = std::fs::canonicalize(parent);
-        absolute_path.ok()
-    });
-    log::info!("Loading file: {file_name:?}");
+    log::info!("Loading file: {tab_path:?}");
     tokio::fs::read(&tab_path)
         .await
         .map_err(|error| FilePickerError::IoError(error.to_string()))
-        .map(|content| (content, parent_folder, file_name, tab_path))
+        .map(|contents| TabFile {
+            contents,
+            path: tab_path,
+        })
 }

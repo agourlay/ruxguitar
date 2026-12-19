@@ -1,7 +1,7 @@
 //! Staff furniture: bar lines, repeats, endings, time signature and focus boxes.
 
 use super::layout::{BEAT_LENGTH, HALF_BEAT_LENGTH, RowSpacing, STRING_LINE_HEIGHT, Staff};
-use crate::parser::song_parser::{MeasureHeader, TimeSignature};
+use crate::parser::model::{MeasureHeader, TimeSignature};
 use crate::ui::utils::TablatureColors;
 use iced::advanced::text::Shaping::Auto;
 use iced::widget::canvas::{Frame, Path, Stroke, Text};

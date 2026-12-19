@@ -1,5 +1,5 @@
 use super::{one_measure_song, rest_at, run_of, two_voice_song};
-use crate::parser::song_parser::{BendEffect, BendPoint, Chord, QUARTER_TIME, Song};
+use crate::parser::model::{BendEffect, BendPoint, Chord, QUARTER_TIME, Song};
 use crate::ui::measure::CanvasMeasure;
 use crate::ui::measure::chord::CHORD_STRING_SPACING;
 use crate::ui::measure::layout::{MEASURE_NOTES_PADDING, Staff};

@@ -1,10 +1,11 @@
+use super::fields::{parse_color, parse_duration, parse_measure_headers};
 use crate::parser::gp345::effect_parser::{parse_beat_effects, parse_chord, parse_note_effects};
 use crate::parser::gp345::primitive_parser::{
     parse_byte_size_string, parse_i8, parse_int, parse_int_byte_sized_string, parse_u8, skip,
 };
-use crate::parser::gp345::song_parser::{
+use crate::parser::model::{
     Beat, GpVersion, MAX_VOICES, Measure, Note, NoteEffect, NoteType, QUARTER_TIME, Song, Track,
-    Voice, convert_velocity, parse_color, parse_duration, parse_measure_headers,
+    Voice, convert_velocity,
 };
 use nom::multi::count;
 use nom::{IResult, Parser};
@@ -236,11 +237,9 @@ impl MusicParser {
                     // push the measure on the track before parsing its beats, like
                     // TuxGuitar, so tied notes can resolve against earlier beats of
                     // the same measure
-                    self.song.tracks[track_index].measures.push(Measure {
-                        header_index: measure_index,
-                        track_index,
-                        ..Default::default()
-                    });
+                    self.song.tracks[track_index]
+                        .measures
+                        .push(Measure::default());
                     let (inner, ()) = self.parse_measure(start, measure_index, track_index)(i)?;
                     i = inner;
                     if self.song.version >= GpVersion::GP5 {
@@ -283,7 +282,6 @@ impl MusicParser {
                 log::debug!("--------");
                 log::debug!("Parsing voice {voice_index}");
                 self.current_measure_mut(track_index).voices.push(Voice {
-                    measure_index: measure_index as i16,
                     ..Default::default()
                 });
                 let (inner, ()) = self.parse_voice(beat_start, track_index, measure_index)(i)?;
@@ -487,24 +485,12 @@ impl MusicParser {
             let (inner, tempo_value) = parse_int(i)?;
             i = inner;
 
-            if volume >= 0 {
-                i = skip(i, 1);
-            }
-            if pan >= 0 {
-                i = skip(i, 1);
-            }
-            if chorus >= 0 {
-                i = skip(i, 1);
-            }
-            if reverb >= 0 {
-                i = skip(i, 1);
-            }
-            if phaser >= 0 {
-                i = skip(i, 1);
-            }
-            if tremolo >= 0 {
-                i = skip(i, 1);
-            }
+            // One transition duration for each enabled mix control.
+            let durations = [volume, pan, chorus, reverb, phaser, tremolo]
+                .into_iter()
+                .filter(|&value| value >= 0)
+                .count();
+            i = skip(i, durations);
 
             if tempo_value >= 0 {
                 // update tempo value for all next measure headers
@@ -628,7 +614,7 @@ impl MusicParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::song_parser::MeasureHeader;
+    use crate::parser::model::MeasureHeader;
 
     fn parser(version: GpVersion) -> MusicParser {
         MusicParser::new(Song {
@@ -653,13 +639,11 @@ mod tests {
         parser.song.tracks = vec![Track {
             measures: vec![Measure {
                 voices: vec![Voice {
-                    measure_index: 0,
                     beats: vec![Beat {
                         notes,
                         ..Default::default()
                     }],
                 }],
-                ..Default::default()
             }],
             ..Default::default()
         }];

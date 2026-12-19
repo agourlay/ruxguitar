@@ -1,4 +1,4 @@
-use crate::parser::song_parser::{GpVersion, Song};
+use crate::parser::model::{GpVersion, Song};
 
 /// The song details shown in the title and status bars.
 #[derive(Debug)]
@@ -62,7 +62,7 @@ impl SongDisplayInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::song_parser::SongInfo;
+    use crate::parser::model::SongInfo;
 
     fn display_info(name: &str, artist: &str, album: &str, copyright: &str) -> SongDisplayInfo {
         let song = Song {

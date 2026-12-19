@@ -1,4 +1,4 @@
-use crate::parser::song_parser::SHARP_NOTES;
+use crate::parser::model::SHARP_NOTES;
 
 /// A human-readable tuning label for a stringed track, or `None` for tracks
 /// with no strings (non-string instruments).

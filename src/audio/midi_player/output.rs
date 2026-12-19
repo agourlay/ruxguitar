@@ -2,15 +2,15 @@
 //! the metronome and percussion) can share both.
 
 use crate::audio::midi_builder::{CC_EXPRESSION, MAX_CHANNELS};
-use crate::audio::midi_event::{FIRST_TICK, MidiEvent, MidiEventType};
-use crate::audio::midi_player_params::TrackSet;
+use crate::audio::midi_event::{EventSource, FIRST_TICK, MidiEvent, MidiEventType};
+use crate::audio::midi_player_params::{MidiPlayerParams, TrackSet};
 use rustysynth::Synthesizer;
 
 #[derive(Clone)]
 struct Channel {
     keys: [TrackSet; 128],
-    bend: Option<u8>,
-    expression: Option<u8>,
+    bend: Option<EventSource>,
+    expression: Option<EventSource>,
 }
 
 impl Channel {
@@ -54,7 +54,7 @@ impl MidiOutput {
             let id = index as i32;
             for (key, owners) in channel.keys.iter_mut().enumerate() {
                 if *owners != TrackSet::EMPTY {
-                    owners.retain(audible);
+                    owners.retain(&audible);
                     if *owners == TrackSet::EMPTY {
                         self.synth.note_off(id, key as i32);
                     }
@@ -75,23 +75,23 @@ impl MidiOutput {
         }
     }
 
-    pub fn send(&mut self, event: &MidiEvent) {
-        let Some(track) = event.track else { return };
+    pub fn send(&mut self, event: &MidiEvent, params: &MidiPlayerParams) {
+        let track = event.source;
         // Channel setup must survive an initially muted track.
         if !self.audible.contains(track) && !(event.tick == FIRST_TICK && event.is_midi_message()) {
             return;
         }
-        log::debug!("[{}] track {track}: {:?}", event.tick, event.event);
+        log::debug!("[{}] source {track:?}: {:?}", event.tick, event.event);
         match event.event {
             MidiEventType::NoteOn(channel, key, velocity) if velocity > 0 => {
-                self.channels[channel as usize].keys[key as usize].insert(track);
+                self.channels[channel as usize].keys[key as usize].set(track, true);
                 self.synth.note_on(channel, key, i32::from(velocity));
             }
             MidiEventType::NoteOff(channel, key) | MidiEventType::NoteOn(channel, key, _) => {
                 let owners = &mut self.channels[channel as usize].keys[key as usize];
                 // An unmatched release can also arrive after unmuting or seeking.
                 if owners.contains(track) {
-                    owners.remove(track);
+                    owners.set(track, false);
                     if *owners == TrackSet::EMPTY {
                         self.synth.note_off(channel, key);
                     }
@@ -117,7 +117,7 @@ impl MidiOutput {
                 self.synth
                     .process_midi_message(channel, command, data1, data2);
             }
-            MidiEventType::TempoChange(_) => unreachable!("tempo has no track"),
+            MidiEventType::TempoChange(tempo) => params.set_tempo(tempo),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! The values offered by the control bar's pick lists.
 
-use crate::parser::song_parser::Song;
+use crate::parser::model::Song;
 use crate::ui::tuning::tuning_label;
 use std::fmt::Display;
 
@@ -160,7 +160,7 @@ impl Display for TrackSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::song_parser::{DEFAULT_BANK, DEFAULT_PERCUSSION_BANK, MidiChannel, Track};
+    use crate::parser::model::{DEFAULT_BANK, DEFAULT_PERCUSSION_BANK, MidiChannel, Track};
 
     fn channel(channel_id: u8, bank: u8) -> MidiChannel {
         MidiChannel {

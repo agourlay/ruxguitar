@@ -1,13 +1,8 @@
-#[cfg(test)]
 use crate::RuxError;
-#[cfg(test)]
+use crate::parser::model::Song;
 use crate::parser::parse_gp_data;
-#[cfg(test)]
-use crate::parser::song_parser::Song;
-#[cfg(test)]
 use std::io::Read;
 
-#[cfg(test)]
 pub fn parse_gp_file(file_path: &str) -> Result<Song, RuxError> {
     let mut file = std::fs::File::open(file_path)?;
     let mut file_data: Vec<u8> = vec![];
@@ -15,10 +10,9 @@ pub fn parse_gp_file(file_path: &str) -> Result<Song, RuxError> {
     parse_gp_data(&file_data)
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::song_parser::{
+    use crate::parser::model::{
         BendEffect, BendPoint, Duration, GpVersion, KeySignature, Marker, NoteType, Padding, Point,
         TripletFeel,
     };
@@ -57,14 +51,6 @@ mod tests {
                     "Track:{t_id} File:{file_name}"
                 );
                 for (m_id, m) in t.measures.iter().enumerate() {
-                    assert_eq!(
-                        m.track_index, t_id,
-                        "Track:{t_id} Measure:{m_id} File:{file_name}"
-                    );
-                    assert_eq!(
-                        m.header_index, m_id,
-                        "Track:{t_id} Measure:{m_id} File:{file_name}"
-                    );
                     // Voice count depends on the parsed format version, not the file
                     // extension: many .gp3/.gp4 files actually contain newer versions.
                     let voice_count = if song.version >= GpVersion::GP5 { 2 } else { 1 };
@@ -238,7 +224,6 @@ mod tests {
 
         // first measure
         let measure = &song.tracks[0].measures[0];
-        assert_eq!(measure.track_index, 0);
         assert_eq!(measure.voices.len(), 2);
 
         assert_eq!(measure.voices[1].beats.len(), 1);
@@ -291,7 +276,6 @@ mod tests {
 
         // second measure
         let measure = &song.tracks[0].measures[1];
-        assert_eq!(measure.track_index, 0);
         assert_eq!(measure.voices.len(), 2);
 
         assert_eq!(measure.voices[1].beats.len(), 1);
@@ -405,7 +389,6 @@ mod tests {
 
         // second measure with the low bends
         let measure = &song.tracks[0].measures[1];
-        assert_eq!(measure.track_index, 0);
         assert_eq!(measure.voices.len(), 2);
 
         assert_eq!(measure.voices[1].beats.len(), 1);
@@ -749,9 +732,10 @@ mod tests {
 
         assert_eq!(guitar_track.measures.len(), 124);
         let measure = &guitar_track.measures[0];
-        assert_eq!(measure.time_signature.numerator, 4);
+        let header = &song.measure_headers[0];
+        assert_eq!(header.time_signature.numerator, 4);
         assert_eq!(
-            measure.time_signature.denominator,
+            header.time_signature.denominator,
             Duration {
                 value: 4,
                 dotted: false,
@@ -760,12 +744,11 @@ mod tests {
                 tuplet_times: 1
             }
         );
-        assert_eq!(measure.key_signature, KeySignature::new(0, false));
+        assert_eq!(header.key_signature, KeySignature::new(0, false));
 
         assert_eq!(measure.voices.len(), 2);
         for v in &measure.voices {
             assert_eq!(v.beats.len(), 1);
-            assert_eq!(v.measure_index, 0);
             assert!(v.beats[0].notes.is_empty());
             assert!(v.beats[0].empty);
         }
@@ -797,7 +780,7 @@ mod tests {
 
     #[test]
     fn unknown_effect_values_fall_back() {
-        use crate::parser::song_parser::{
+        use crate::parser::model::{
             GraceEffectTransition, Octave, TremoloPickingEffect, TrillEffect,
         };
         assert_eq!(

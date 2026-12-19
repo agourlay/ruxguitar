@@ -1,6 +1,6 @@
 //! Rhythm under the staff: stems, beams, rests, dots and tuplet brackets.
 
-use crate::parser::song_parser::{Beat, Duration, MeasureHeader, QUARTER_TIME};
+use crate::parser::model::{Beat, Duration, MeasureHeader, QUARTER_TIME};
 use crate::ui::utils::TablatureColors;
 use iced::advanced::text::Shaping::Auto;
 use iced::widget::canvas::{Frame, Path, Stroke, Text};

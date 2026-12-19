@@ -5,8 +5,6 @@ use iced::widget::space::horizontal;
 use iced::widget::{Text, column, container, pick_list, row, rule, slider, stack, text};
 use iced::{Alignment, Border, Element, Length, Theme};
 
-use crate::audio::midi_player::AudioPlayer;
-use crate::parser::song_parser::{MeasureHeader, QUARTER_TIME};
 use crate::ui::icons::{
     close_icon, count_in_icon, metronome_icon, open_icon, pause_icon, play_icon, stop_icon,
 };
@@ -17,7 +15,8 @@ use crate::ui::utils::{
     TablatureColors, action_gated, action_toggle, modal, untitled_text_table_box,
 };
 
-use super::app::{Message, RuxApplication};
+use super::app::RuxApplication;
+use crate::ui::message::Message;
 
 /// Vertical space between the control bar, tablature and status bar.
 const SECTION_SPACING: f32 = 20.0;
@@ -85,8 +84,7 @@ impl RuxApplication {
     fn track_sounds(&self, tracks: usize) -> Vec<TrackSound> {
         (0..tracks)
             .map(|track| {
-                self.audio_player
-                    .as_ref()
+                self.player()
                     .map_or_else(TrackSound::default, |player| TrackSound {
                         solo: player.is_track_solo(track),
                         muted: player.is_track_muted(track),
@@ -138,7 +136,7 @@ impl RuxApplication {
 
     /// Play/pause, stop and where playback stands, once a song can play.
     fn transport_controls(&self) -> Element<'_, Message> {
-        let Some(audio_player) = &self.audio_player else {
+        let Some(audio_player) = self.player() else {
             return row![horizontal()].into();
         };
         let (icon, message) = if audio_player.is_playing() {
@@ -161,7 +159,7 @@ impl RuxApplication {
                     );
                 }
                 position_label(
-                    &tablature.song.measure_headers,
+                    tablature.playback_time(self.prefs.tempo.percentage),
                     tablature.focused_measure(),
                     tablature.measure_count(),
                 )
@@ -198,10 +196,7 @@ impl RuxApplication {
             Message::ToggleCountIn,
             self.prefs.count_in,
         );
-        let current_volume = self
-            .audio_player
-            .as_ref()
-            .map_or(self.prefs.master_volume, AudioPlayer::master_volume);
+        let current_volume = self.prefs.master_volume;
         let short = self.window_size.width < SHORT_LABELS;
         let volume_slider = slider(0.0..=1.0, current_volume, Message::MasterVolumeChanged)
             .step(0.01_f32)
@@ -261,37 +256,17 @@ impl RuxApplication {
     }
 }
 
-/// Where playback stands: the focused measure out of all of them, and the
-/// time it starts at out of the song's length.
-fn position_label(headers: &[MeasureHeader], focused: usize, total_measures: usize) -> String {
+fn position_label((elapsed, total): (f64, f64), focused: usize, total_measures: usize) -> String {
     format!(
         "Measure {}/{} \u{2022} {}/{}",
         focused + 1,
         total_measures,
-        format_mmss(song_time_up_to_measure(headers, focused)),
-        format_mmss(song_time_up_to_measure(headers, total_measures)),
+        format_mmss(elapsed),
+        format_mmss(total),
     )
 }
 
-/// Seconds elapsed from the song's start up to (but not including) `measure_idx`.
-/// Tempo changes across measures are honored. Repeats are ignored — we compute
-/// the song's linear duration, not expanded playback time.
-fn song_time_up_to_measure(headers: &[MeasureHeader], measure_idx: usize) -> f32 {
-    headers
-        .iter()
-        .take(measure_idx)
-        .enumerate()
-        .map(|(i, h)| {
-            let next_start = headers
-                .get(i + 1)
-                .map_or(h.start + h.length(), |next| next.start);
-            let duration_ticks = next_start.saturating_sub(h.start) as f32;
-            duration_ticks / QUARTER_TIME as f32 * 60.0 / h.tempo.value as f32
-        })
-        .sum()
-}
-
-fn format_mmss(seconds: f32) -> String {
+fn format_mmss(seconds: f64) -> String {
     let total = seconds.max(0.0) as u32;
     format!("{}:{:02}", total / 60, total % 60)
 }
@@ -299,7 +274,8 @@ fn format_mmss(seconds: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::song_parser::Tempo;
+    use crate::audio::playback_order::PlaybackTimeline;
+    use crate::parser::model::{MeasureHeader, QUARTER_TIME, Tempo};
 
     fn measure(start: u32, bpm: u32) -> MeasureHeader {
         MeasureHeader {
@@ -318,9 +294,9 @@ mod tests {
             measure(QUARTER_TIME + bar, 120),
             measure(QUARTER_TIME + 2 * bar, 60),
         ];
-        assert_eq!(song_time_up_to_measure(&headers, 0), 0.0);
-        assert_eq!(song_time_up_to_measure(&headers, 2), 4.0);
-        assert_eq!(song_time_up_to_measure(&headers, 3), 8.0);
+        let timeline = PlaybackTimeline::new(&headers);
+        assert_eq!(timeline.time(0, 100), (0.0, 8.0));
+        assert_eq!(timeline.time(timeline.seek_tick(2), 100), (4.0, 8.0));
     }
 
     #[test]
@@ -328,7 +304,11 @@ mod tests {
         let bar = QUARTER_TIME * 4;
         let headers = [measure(QUARTER_TIME, 120), measure(QUARTER_TIME + bar, 120)];
         assert_eq!(
-            position_label(&headers, 1, 2),
+            position_label(
+                PlaybackTimeline::new(&headers).time(headers[1].start, 100),
+                1,
+                2
+            ),
             "Measure 2/2 \u{2022} 0:02/0:04"
         );
     }

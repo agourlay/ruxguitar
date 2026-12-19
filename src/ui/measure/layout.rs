@@ -1,13 +1,13 @@
 //! Measure geometry: annotation rows, beat widths and measure height.
 
-use super::beat::grace_label;
+use super::annotations::grace_label;
 use super::chord::{
     CHORD_DIAGRAM_HEIGHT, CHORD_FIRST_FRET_SPACE, CHORD_STRING_SPACING, chord_diagram_width,
     has_diagram,
 };
-use super::columns::{Column, column_annotations, measure_columns};
+use super::columns::{Column, column_annotations};
 use super::rhythm::stem_beams;
-use crate::parser::song_parser::{
+use crate::parser::model::{
     Beat, BeatStrokeDirection, Duration, Measure, MeasureHeader, Note, QUARTER_TIME, SlideType,
 };
 
@@ -93,6 +93,7 @@ impl RowSpacing {
     /// Which rows a measure uses, and how tall they need to be.
     pub(super) fn for_measure(
         measure: &Measure,
+        columns: &[Column],
         header: &MeasureHeader,
         has_tempo_label: bool,
         has_signature_label: bool,
@@ -112,7 +113,6 @@ impl RowSpacing {
             spacing.signature = ROW_SIGNATURE;
         }
         // every beat drawn, of every voice
-        let columns = measure_columns(measure);
         let beats: Vec<&Beat> = columns
             .iter()
             .flat_map(|column| &column.beats)
@@ -365,11 +365,7 @@ pub(super) fn lyric_extra_width(lyrics: &[String], beat_index: usize, base: f32)
 
 /// Total canvas height: annotation rows, the staff, and the footer.
 pub(super) fn measure_height(rows: RowSpacing, string_count: usize) -> f32 {
-    rows.first_string_y()
-        + STRING_LINE_HEIGHT * (string_count - 1) as f32
-        + rows.staff_footer
-        + rows.second_rhythm
-        + rows.lyric
+    Staff::new(rows, string_count).bottom() + rows.staff_footer + rows.second_rhythm + rows.lyric
 }
 
 /// Natural width of a beat: base length, room for bend arrows (like
@@ -427,6 +423,7 @@ pub(super) fn beat_natural_width(
 pub(super) fn column_natural_width(
     measure: &Measure,
     columns: &[Column],
+    multiple_voices: bool,
     index: usize,
     quarter_spacing: f32,
     lyrics: &[String],
@@ -440,7 +437,7 @@ pub(super) fn column_natural_width(
             .find(|&&(voice, _)| voice == 0)
             .map_or(0.0, |&(_, beat)| lyric_extra_width(lyrics, beat, base))
     };
-    if !columns.iter().any(Column::has_other_voices) {
+    if !multiple_voices {
         let (_, beat_index) = column.beats[0];
         let beats = &measure.voices[0].beats;
         let beat = &beats[beat_index];

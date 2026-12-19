@@ -2,8 +2,8 @@
 //! These are stateless transforms (velocity, duration, triplet feel, strokes)
 //! with no MIDI/event-emitting side effects.
 
-use super::builder::MeasureContext;
-use crate::parser::song_parser::{
+use super::MeasureContext;
+use crate::parser::model::{
     Beat, BeatStrokeDirection, MIN_VELOCITY, MidiChannel, Note, NoteType, QUARTER_TIME, SlideType,
     Track, TripletFeel, VELOCITY_INCREMENT,
 };
@@ -53,9 +53,9 @@ pub(super) fn apply_duration_effect(
         ..
     } = *context;
     let repeat_close = header.repeat_close > 0;
-    let tempo = header.tempo.value;
     let (measure_id, current_move) = playback_order[playback_index];
     let note_beat = &track.measures[measure_id].voices[voice_id].beats[beat_id];
+    let tempo = header.tempo_at(note_beat.start);
     let mut let_ring = note.effect.let_ring;
     let mut last_end =
         current_move + i64::from(note_beat.start) + i64::from(note_beat.duration.time());
@@ -298,35 +298,36 @@ pub(super) fn compute_stroke_offsets(
         return offsets;
     }
 
-    // build bitmask of strings that have non-tied notes
-    let mut strings_used: u32 = 0;
+    // Mark sounding strings in the result itself. Ignore invalid string
+    // numbers just as note scheduling does.
     for note in &beat.notes {
-        if note.kind != NoteType::Tie {
-            strings_used |= 1 << (note.string as u32 - 1);
+        if note.kind != NoteType::Tie
+            && note.string > 0
+            && let Some(slot) = offsets.get_mut(note.string as usize - 1)
+        {
+            *slot = 1;
         }
     }
 
-    // assign cumulative offsets in stroke direction order
-    let mut stroke_move: u32 = 0;
-    for i in 0..string_count {
-        let index = match beat.effect.stroke.direction {
-            BeatStrokeDirection::Down => (string_count - 1) - i,
-            BeatStrokeDirection::Up => i,
-            BeatStrokeDirection::None => unreachable!(),
-        };
-        if strings_used & (1 << index) != 0 {
-            offsets[index] = stroke_move;
+    let mut stroke_move = 0;
+    let assign = |slot: &mut u32| {
+        if *slot != 0 {
+            *slot = stroke_move;
             stroke_move += stroke_increment;
         }
+    };
+    if beat.effect.stroke.direction == BeatStrokeDirection::Down {
+        offsets.iter_mut().rev().for_each(assign);
+    } else {
+        offsets.iter_mut().for_each(assign);
     }
-
     offsets
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::song_parser::{
+    use crate::parser::model::{
         DEFAULT_BANK, DEFAULT_PERCUSSION_BANK, DEFAULT_VELOCITY, Measure, MeasureHeader,
         NoteEffect, Voice,
     };
@@ -368,11 +369,7 @@ mod tests {
         let measures = measures
             .into_iter()
             .map(|beats| Measure {
-                voices: vec![Voice {
-                    measure_index: 0,
-                    beats,
-                }],
-                ..Default::default()
+                voices: vec![Voice { beats }],
             })
             .collect();
         let track = Track {
@@ -400,6 +397,18 @@ mod tests {
             playback_index: 0,
         };
         apply_duration_effect(&context, 0, beat_id, note, QUARTER_TIME)
+    }
+
+    #[test]
+    fn strokes_skip_invalid_strings_and_are_not_limited_to_a_word() {
+        let mut chord = beat(
+            0,
+            [0, -1, 1, 33, 99].map(|s| note(s, NoteType::Normal)).into(),
+        );
+        chord.effect.stroke.direction = BeatStrokeDirection::Up;
+        let offsets = compute_stroke_offsets(&chord, 15, 33);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(offsets[32], 15);
     }
 
     #[test]

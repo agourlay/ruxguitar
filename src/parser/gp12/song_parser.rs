@@ -5,15 +5,15 @@
 //! and store each measure's beats track after track.
 
 use crate::RuxError;
+use crate::parser::gp345::fields::convert_repeat_alternative;
 use crate::parser::gp345::primitive_parser::{
     make_string, parse_bool, parse_i8, parse_int, parse_u8, skip,
 };
-use crate::parser::gp345::song_parser::convert_repeat_alternative;
 use crate::parser::model::{
     Beat, BendEffect, BendPoint, Chord, DEFAULT_BANK, DEFAULT_PERCUSSION_BANK, DEFAULT_VELOCITY,
-    Duration, GpVersion, HarmonicEffect, HarmonicType, KeySignature, Measure, MeasureHeader,
-    MidiChannel, Note, NoteEffect, NoteType, QUARTER_TIME, SlapEffect, SlideType, Song, SongInfo,
-    Tempo, TimeSignature, Track, TripletFeel, Voice, convert_velocity,
+    Duration, GpVersion, HarmonicEffect, KeySignature, Measure, MeasureHeader, MidiChannel, Note,
+    NoteEffect, NoteType, QUARTER_TIME, SlapEffect, SlideType, Song, SongInfo, Tempo,
+    TimeSignature, Track, TripletFeel, Voice, convert_velocity,
 };
 use nom::IResult;
 use nom::bytes::complete::take;
@@ -251,8 +251,7 @@ fn parse_track(
             track.fret_count = fret_count.clamp(0, i32::from(u8::MAX)) as u8;
             let (inner, name) = parse_sized_byte_string(inner)?;
             track.name = name;
-            let (inner, solo) = parse_bool(inner)?;
-            track.solo = solo;
+            let (inner, _solo) = parse_bool(inner)?; // mix settings are controlled by the player
             let (inner, volume) = parse_int(inner)?;
             let (inner, balance) = parse_int(inner)?;
             let (inner, chorus) = parse_int(inner)?;
@@ -341,16 +340,10 @@ impl<'s> MeasureReader<'s> {
     ) -> IResult<&'a [u8], ()> {
         let (i, numerator) = parse_u8(i)?;
         let (i, denominator) = parse_u8(i)?;
-        if numerator == 0 || !denominator.is_power_of_two() || denominator > 64 {
+        let Some(signature) = TimeSignature::new(numerator, denominator) else {
             return verify_failure(i);
-        }
-        header.time_signature = TimeSignature {
-            numerator,
-            denominator: Duration {
-                value: u16::from(denominator),
-                ..Default::default()
-            },
         };
+        header.time_signature = signature;
         let mut i = skip(i, 6);
 
         let track_count = self.song.tracks.len();
@@ -385,19 +378,13 @@ impl<'s> MeasureReader<'s> {
         let header_index = self.song.measure_headers.len();
         let measure_start = header.start;
         let measure_end = measure_start + header.length();
-        let key_signature = header.key_signature;
         self.song.measure_headers.push(header);
 
         for (track_index, beat_count) in beat_counts.into_iter().enumerate() {
             self.song.tracks[track_index].measures.push(Measure {
-                key_signature,
-                track_index,
-                header_index,
                 voices: vec![Voice {
-                    measure_index: header_index as i16,
                     beats: Vec::with_capacity(beat_count),
                 }],
-                ..Default::default()
             });
             let mut start = measure_start;
             for _ in 0..beat_count {
@@ -690,13 +677,10 @@ fn parse_beat_effects<'a>(i: &'a [u8], effect: &mut NoteEffect) -> IResult<&'a [
         6 => effect.slap = SlapEffect::Slapping,
         7 => effect.slap = SlapEffect::Popping,
         8 | 9 => {
-            effect.harmonic = Some(HarmonicEffect {
-                kind: if kind == 8 {
-                    HarmonicType::Natural
-                } else {
-                    HarmonicType::Artificial
-                },
-                ..Default::default()
+            effect.harmonic = Some(if kind == 8 {
+                HarmonicEffect::Natural
+            } else {
+                HarmonicEffect::Artificial { interval: 0 }
             });
         }
         _ => {}
@@ -984,14 +968,18 @@ mod tests {
             (5, SlapEffect::Tapping, None),
             (6, SlapEffect::Slapping, None),
             (7, SlapEffect::Popping, None),
-            (8, SlapEffect::None, Some(HarmonicType::Natural)),
-            (9, SlapEffect::None, Some(HarmonicType::Artificial)),
+            (8, SlapEffect::None, Some(HarmonicEffect::Natural)),
+            (
+                9,
+                SlapEffect::None,
+                Some(HarmonicEffect::Artificial { interval: 0 }),
+            ),
         ] {
             let mut effect = NoteEffect::default();
             let bytes = [code, 0xff];
             let (rest, ()) = parse_beat_effects(&bytes, &mut effect).unwrap();
             assert_eq!(effect.slap, slap);
-            assert_eq!(effect.harmonic.map(|h| h.kind), harmonic);
+            assert_eq!(effect.harmonic, harmonic);
             assert_eq!(rest, &[0xff]);
         }
     }

@@ -1,8 +1,8 @@
 //! Note and beat effects drawn on the staff: slides, arcs, bends, strokes and tremolo.
 
-use super::beat::BeatSlot;
+use super::geometry::BeatSlot;
 use super::layout::{BEND_ARROW_WIDTH, SLIDE_IN_WIDTH, STRING_LINE_HEIGHT, Staff};
-use crate::parser::song_parser::{Beat, BeatStrokeDirection, TremoloPickingEffect};
+use crate::parser::model::{Beat, BeatStrokeDirection, TremoloPickingEffect};
 use crate::ui::utils::TablatureColors;
 use iced::advanced::text::Shaping::Auto;
 use iced::widget::canvas::{Frame, LineDash, Path, Stroke, Text};

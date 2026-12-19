@@ -1,6 +1,6 @@
 //! Chord diagrams drawn above the staff.
 
-use crate::parser::song_parser::Chord;
+use crate::parser::model::Chord;
 use crate::ui::utils::TablatureColors;
 use iced::advanced::text::Shaping::Auto;
 use iced::widget::canvas::{Frame, Path, Stroke, Text};

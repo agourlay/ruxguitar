@@ -23,18 +23,15 @@ pub struct GpxScore {
 }
 
 #[derive(Debug, Default)]
-pub struct GpxAutomation {
-    pub kind: Option<String>,
-    pub bar_id: i32,
-    pub position: i32,
-    pub linear: bool,
-    pub visible: bool,
-    pub value: Vec<i32>,
+pub struct GpxTempo {
+    pub bar_id: usize,
+    /// Fraction of the bar elapsed when this marking takes effect.
+    pub position: f64,
+    pub bpm: u32,
 }
 
 #[derive(Debug, Default)]
 pub struct GpxTrack {
-    pub id: i32,
     pub name: String,
     pub tuning_pitches: Option<Vec<i32>>,
     pub color: Option<Vec<i32>>,
@@ -51,8 +48,6 @@ pub struct GpxTrack {
 pub struct GpxChord {
     pub id: i32,
     pub name: Option<String>,
-    pub string_count: Option<i32>,
-    pub fret_count: Option<i32>,
     pub base_fret: Option<i32>,
     pub frets: Vec<Option<i32>>,
 }
@@ -60,8 +55,8 @@ pub struct GpxChord {
 #[derive(Debug, Default)]
 pub struct GpxMasterBar {
     pub bar_ids: Vec<i32>,
-    pub time: Option<Vec<i32>>,
-    pub repeat_count: i32,
+    pub time: crate::parser::model::TimeSignature,
+    pub repeat_count: i8,
     pub repeat_start: bool,
     pub accidental_count: i32,
     pub mode: Option<String>,
@@ -74,7 +69,6 @@ pub struct GpxMasterBar {
 pub struct GpxBar {
     pub id: i32,
     pub voice_ids: Vec<i32>,
-    pub clef: Option<String>,
     pub simile_mark: Option<String>,
 }
 
@@ -249,8 +243,7 @@ pub struct GpxRhythm {
     pub id: i32,
     pub note_value: Option<String>,
     pub augmentation_dot_count: i32,
-    pub primary_tuplet_num: i32,
-    pub primary_tuplet_den: i32,
+    pub primary_tuplet: Option<(u8, u8)>,
 }
 
 #[derive(Debug, Default)]
@@ -263,7 +256,7 @@ pub struct GpxDocument {
     pub beats: Vec<GpxBeat>,
     pub notes: Vec<GpxNote>,
     pub rhythms: Vec<GpxRhythm>,
-    pub automations: Vec<GpxAutomation>,
+    pub tempos: Vec<GpxTempo>,
 }
 
 impl GpxDocument {
@@ -285,19 +278,5 @@ impl GpxDocument {
 
     pub fn rhythm(&self, id: i32) -> Option<&GpxRhythm> {
         self.rhythms.iter().find(|r| r.id == id)
-    }
-
-    /// Most recent automation of the given type at or before `until_bar_id`.
-    pub fn automation(&self, kind: &str, until_bar_id: i32) -> Option<&GpxAutomation> {
-        let mut result: Option<&GpxAutomation> = None;
-        for automation in &self.automations {
-            if automation.kind.as_deref() == Some(kind)
-                && automation.bar_id <= until_bar_id
-                && result.is_none_or(|r| automation.bar_id > r.bar_id)
-            {
-                result = Some(automation);
-            }
-        }
-        result
     }
 }

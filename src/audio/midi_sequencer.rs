@@ -1,5 +1,5 @@
 use crate::audio::midi_event::MidiEvent;
-use crate::parser::song_parser::QUARTER_TIME;
+use crate::parser::model::QUARTER_TIME;
 use std::ops::Range;
 
 /// Events to play for one step of the playback, as index ranges into
@@ -12,7 +12,22 @@ pub struct Step {
     pub tick: u32,
     /// Set when the step crossed the loop end: playback restarted at the
     /// loop start, and these events of the new pass follow `events`.
-    pub restart: Option<Range<usize>>,
+    pub restart: Option<Restart>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Restart {
+    pub tempo: u32,
+    pub events: Range<usize>,
+}
+
+/// Keep the loop bounds and the tempo to restore together under the
+/// sequencer lock, even when replacing an active loop during playback.
+#[derive(Clone, Copy)]
+struct LoopRegion {
+    start: u32,
+    end: u32,
+    tempo: u32,
 }
 
 /// MIDI ticks per audio frame, kept as an exact ratio so splitting a buffer
@@ -24,19 +39,71 @@ pub struct TickRate {
 }
 
 impl TickRate {
+    #[cfg(test)]
     pub const fn new(tempo: u32, sample_rate: u32) -> Self {
+        Self::scaled(tempo, 100, sample_rate)
+    }
+
+    /// Keep fractional BPM at reduced speeds. The denominator stays fixed
+    /// across tempo changes, so the sequencer can carry its remainder.
+    pub(super) const fn scaled(tempo: u32, percentage: u32, sample_rate: u32) -> Self {
         Self {
-            units_per_frame: tempo as u64 * QUARTER_TIME as u64,
-            units_per_tick: 60 * sample_rate as u64,
+            units_per_frame: tempo as u64 * percentage as u64 * QUARTER_TIME as u64,
+            units_per_tick: 6000 * sample_rate as u64,
         }
     }
 
+    #[cfg(test)]
     pub fn ticks_for_frames(self, frames: usize) -> f64 {
         frames as f64 * self.units_per_frame as f64 / self.units_per_tick as f64
     }
 }
 
+/// Count in on the same integer sample clock as the sequencer. The
+/// elapsed fraction carries across callbacks, even when the tempo changes.
+#[derive(Default)]
+pub(super) struct CountIn {
+    elapsed: u64,
+    next_click: u64,
+    beat: u64,
+    end: u64,
+}
+
+impl CountIn {
+    pub(super) const fn new(total_ticks: u32, beat_ticks: u32, rate: TickRate) -> Self {
+        Self {
+            elapsed: 0,
+            next_click: 0,
+            beat: beat_ticks as u64 * rate.units_per_tick,
+            end: total_ticks as u64 * rate.units_per_tick,
+        }
+    }
+
+    /// Take at most one beat's worth of frames, stopping at its boundary.
+    /// The caller can render several clicks and the first notes in one buffer.
+    pub(super) fn take_frames(
+        &mut self,
+        available: usize,
+        rate: TickRate,
+    ) -> Option<(usize, bool)> {
+        if self.elapsed >= self.end || self.beat == 0 || available == 0 {
+            return None;
+        }
+        let click = self.elapsed >= self.next_click;
+        if click {
+            self.next_click = self.elapsed - self.elapsed % self.beat + self.beat;
+        }
+        let remaining = self.next_click.min(self.end) - self.elapsed;
+        let frames = remaining
+            .div_ceil(rate.units_per_frame)
+            .min(available as u64);
+        self.elapsed += frames * rate.units_per_frame;
+        Some((frames as usize, click))
+    }
+}
+
 pub struct MidiSequencer {
+    loop_region: Option<LoopRegion>,
     last_tick: u32,
     tick: u32,
     /// Fraction of a tick in units of the current stream's sample clock.
@@ -55,6 +122,7 @@ impl MidiSequencer {
                 .all(|w| w[0].tick <= w[1].tick)
         );
         Self {
+            loop_region: None,
             last_tick: 0,
             tick: 0,
             tick_remainder: 0,
@@ -63,9 +131,16 @@ impl MidiSequencer {
         }
     }
 
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn events(&self) -> &[MidiEvent] {
-        &self.sorted_events
+    pub const fn events(&self) -> &[MidiEvent] {
+        self.sorted_events.as_slice()
+    }
+
+    pub fn set_loop(&mut self, start: u32, end: u32, tempo: u32) {
+        self.loop_region = (start < end).then_some(LoopRegion { start, end, tempo });
+    }
+
+    pub const fn clear_loop(&mut self) {
+        self.loop_region = None;
     }
 
     pub fn set_tick(&mut self, tick: u32) {
@@ -83,7 +158,8 @@ impl MidiSequencer {
     }
 
     pub fn is_exhausted(&self) -> bool {
-        !self.needs_init
+        self.loop_region.is_none()
+            && !self.needs_init
             && self
                 .sorted_events
                 .last()
@@ -97,12 +173,7 @@ impl MidiSequencer {
 
     /// Frames to render before the next group of MIDI events or the loop end.
     /// After a seek, dispatch the events at the target before rendering a frame.
-    pub fn frames_until_event(
-        &self,
-        available: usize,
-        rate: TickRate,
-        loop_range: Option<(u32, u32)>,
-    ) -> usize {
+    pub fn frames_until_event(&self, available: usize, rate: TickRate) -> usize {
         if self.needs_init {
             return 0;
         }
@@ -110,7 +181,7 @@ impl MidiSequencer {
             .sorted_events
             .partition_point(|event| event.tick <= self.get_tick());
         let event_tick = self.sorted_events.get(next).map(|event| event.tick);
-        let loop_end = loop_range.map(|(_, end)| end);
+        let loop_end = self.loop_region.map(|region| region.end);
         event_tick
             .into_iter()
             .chain(loop_end)
@@ -127,9 +198,9 @@ impl MidiSequencer {
     /// when a loop is given. Crossing the loop end plays the events left
     /// before it, then restarts at the loop start with the time that ran
     /// past the end, so every pass keeps the beat.
-    pub fn step(&mut self, rate: TickRate, frames: usize, loop_range: Option<(u32, u32)>) -> Step {
+    pub fn step(&mut self, rate: TickRate, frames: usize) -> Step {
         self.advance(rate, frames);
-        let Some((start, end)) = loop_range.filter(|&(start, end)| start < end) else {
+        let Some(LoopRegion { start, end, tempo }) = self.loop_region else {
             return self.pending_step();
         };
         if self.tick < end {
@@ -151,7 +222,10 @@ impl MidiSequencer {
         Step {
             events,
             tick,
-            restart: Some(self.next_events_range().unwrap_or_default()),
+            restart: Some(Restart {
+                tempo,
+                events: self.next_events_range().unwrap_or_default(),
+            }),
         }
     }
 
@@ -221,14 +295,42 @@ impl MidiSequencer {
 mod tests {
     use super::*;
     use crate::audio::midi_builder::MidiBuilder;
-    use crate::audio::midi_event::MidiEventType;
+    use crate::audio::midi_event::{EventSource, MidiEventType};
     use crate::parser::song_parser_tests::parse_gp_file;
-    use std::rc::Rc;
 
     // At this fixture's sample rate, a MIDI tick at 120 BPM spans exactly 25 frames.
     const SAMPLE_RATE: u32 = 48_000;
     const RATE: TickRate = TickRate::new(120, SAMPLE_RATE);
     const STEP_FRAMES: usize = SAMPLE_RATE as usize / 10;
+
+    #[test]
+    fn clearing_a_loop_allows_the_sequence_to_finish() {
+        let mut sequencer = MidiSequencer::new(vec![]);
+        sequencer.set_loop(1000, 2000, 90);
+        sequencer.step(RATE, 0);
+        assert!(!sequencer.is_exhausted());
+        sequencer.clear_loop();
+        assert!(sequencer.is_exhausted());
+    }
+
+    #[test]
+    fn count_in_clicks_and_duration_do_not_depend_on_the_buffer_size() {
+        for available in [1, 257, 1024, 100_000] {
+            let rate = TickRate::scaled(121, 75, 44_100);
+            let mut count_in = CountIn::new(3 * 480, 480, rate);
+            let mut elapsed = 0;
+            let mut clicks = vec![];
+            while let Some((frames, click)) = count_in.take_frames(available, rate) {
+                if click {
+                    clicks.push(elapsed);
+                }
+                elapsed += frames;
+            }
+            let beat_frame = |beat: usize| (beat * 44_100 * 60 * 100).div_ceil(2 * 121 * 75);
+            assert_eq!(clicks, [0, beat_frame(1), beat_frame(2)]);
+            assert_eq!(elapsed, beat_frame(3));
+        }
+    }
 
     #[test]
     fn fractional_ticks_follow_the_sample_clock() {
@@ -256,7 +358,7 @@ mod tests {
         let mut out = step.events.as_ref().map(ticks).unwrap_or_default();
         if let Some(restart) = &step.restart {
             out.push("|".to_string());
-            out.extend(ticks(restart));
+            out.extend(ticks(&restart.events));
         }
         out
     }
@@ -267,12 +369,12 @@ mod tests {
             .map(|tick| MidiEvent::new_tempo_change(tick, 120))
             .to_vec();
         let mut sequencer = MidiSequencer::new(events);
-        let loop_range = Some((1000, 2000));
+        sequencer.set_loop(1000, 2000, 120);
         sequencer.set_tick(1000);
 
         let mut played = Vec::new();
         for _ in 0..12 {
-            let step = sequencer.step(RATE, STEP_FRAMES, loop_range);
+            let step = sequencer.step(RATE, STEP_FRAMES);
             played.extend(step_ticks(&sequencer, &step));
         }
         // first step only lands on the start (seek init), then 192 ticks a step;
@@ -289,20 +391,17 @@ mod tests {
     #[test]
     fn loop_restart_carries_the_overshoot() {
         let mut sequencer = MidiSequencer::new(vec![MidiEvent::new_tempo_change(5000, 120)]);
-        let loop_range = Some((1000, 2000));
+        sequencer.set_loop(1000, 2000, 120);
         sequencer.set_tick(1000);
-        sequencer.step(RATE, STEP_FRAMES, loop_range); // init: tick 1000
+        sequencer.step(RATE, STEP_FRAMES); // init: tick 1000
         for _ in 0..5 {
-            let step = sequencer.step(RATE, STEP_FRAMES, loop_range);
+            let step = sequencer.step(RATE, STEP_FRAMES);
             assert_eq!(step.restart, None);
         }
         assert_eq!(sequencer.get_tick(), 1960);
-        assert_eq!(
-            sequencer.frames_until_event(STEP_FRAMES, RATE, loop_range),
-            1000
-        );
+        assert_eq!(sequencer.frames_until_event(STEP_FRAMES, RATE), 1000);
         // 1960 + 192 = 2152: 152 ticks past the end carry into the next pass
-        let step = sequencer.step(RATE, STEP_FRAMES, loop_range);
+        let step = sequencer.step(RATE, STEP_FRAMES);
         assert_eq!(step.tick, 1999);
         assert!(step.restart.is_some());
         assert_eq!(sequencer.get_tick(), 1152);
@@ -313,7 +412,9 @@ mod tests {
     fn loop_after_seek_past_its_end_restarts_at_start() {
         let mut sequencer = MidiSequencer::new(vec![MidiEvent::new_tempo_change(1000, 120)]);
         sequencer.set_tick(3000);
-        let step = sequencer.step(RATE, STEP_FRAMES, Some((1000, 2000)));
+        sequencer.set_loop(1000, 2000, 90);
+        let step = sequencer.step(RATE, STEP_FRAMES);
+        assert_eq!(step.restart.as_ref().unwrap().tempo, 90);
         assert_eq!(step_ticks(&sequencer, &step), ["|", "1000"]);
         assert_eq!(sequencer.get_tick(), 1000);
     }
@@ -322,8 +423,9 @@ mod tests {
     fn empty_loop_plays_through() {
         let mut sequencer = MidiSequencer::new(vec![MidiEvent::new_tempo_change(1000, 120)]);
         sequencer.set_tick(900);
-        sequencer.step(RATE, STEP_FRAMES, Some((2000, 2000)));
-        let step = sequencer.step(RATE, STEP_FRAMES, Some((2000, 2000)));
+        sequencer.set_loop(2000, 2000, 120);
+        sequencer.step(RATE, STEP_FRAMES);
+        let step = sequencer.step(RATE, STEP_FRAMES);
         assert_eq!(step.restart, None);
         assert_eq!(step_ticks(&sequencer, &step), ["1000"]);
     }
@@ -373,7 +475,6 @@ mod tests {
     fn test_sequence_demo_song() {
         const FILE_PATH: &str = "test-files/Demo v5.gp5";
         let song = parse_gp_file(FILE_PATH).unwrap();
-        let song = Rc::new(song);
         let builder = MidiBuilder::new();
         let events = builder.build_for_song(&song);
         let events_len = 5740;
@@ -420,7 +521,7 @@ mod tests {
         let event = |tick, key| MidiEvent {
             tick,
             event: MidiEventType::NoteOn(0, key, 95),
-            track: Some(0),
+            source: EventSource::Track(0),
         };
         let events = vec![
             event(5, 60),
@@ -456,17 +557,17 @@ mod tests {
             MidiEvent {
                 tick: 100,
                 event: MidiEventType::NoteOn(0, 60, 95),
-                track: Some(0),
+                source: EventSource::Track(0),
             },
             MidiEvent {
                 tick: 200,
                 event: MidiEventType::NoteOn(0, 62, 95),
-                track: Some(0),
+                source: EventSource::Track(0),
             },
             MidiEvent {
                 tick: 300,
                 event: MidiEventType::NoteOn(0, 64, 95),
-                track: Some(0),
+                source: EventSource::Track(0),
             },
         ];
         let mut sequencer = MidiSequencer::new(events);
@@ -496,7 +597,6 @@ mod tests {
         let song = parse_gp_file(FILE_PATH).unwrap();
         let timeline = crate::audio::playback_order::PlaybackTimeline::new(&song.measure_headers);
 
-        let song = Rc::new(song);
         let builder = MidiBuilder::new();
         let events = builder.build_for_song(&song);
         let mut sequencer = MidiSequencer::new(events.clone());

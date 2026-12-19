@@ -7,11 +7,14 @@
 //! machine it runs on.
 
 use super::*;
-use crate::parser::song_parser::QUARTER_TIME;
+use crate::parser::model::QUARTER_TIME;
+use crate::ui::picker::TabFile;
+use iced::Point;
 use iced::advanced::renderer::{Headless, Style};
 use iced::advanced::widget::operation::scrollable::scroll_to;
 use iced::advanced::{clipboard, graphics};
 use iced::mouse::{self, Cursor};
+use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Event, Font, Renderer};
 use iced_runtime::user_interface::{Cache, UserInterface};
 use std::borrow::Cow;
@@ -266,10 +269,12 @@ fn record_the_demo() {
     let mut app = RuxApplication::new(None, Config::in_memory(SessionState::default()));
     app.theme = rux_theme(true);
     let path = PathBuf::from(TAB_FILE);
-    let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
     let content = std::fs::read(&path).expect("the demo's tab file");
-    let _ = app.update(Message::FileOpened(Ok((content, None, file_name, path))));
-    assert!(app.audio_player.is_some(), "the demo needs a player");
+    let _ = app.update(Message::FileOpened(Ok(TabFile {
+        contents: content,
+        path,
+    })));
+    assert!(app.player().is_some(), "the demo needs a player");
     let _ = app.update(Message::TablatureResized(TABLATURE_SIZE));
     let (first, last) = LOOP;
     film.hold(&app, 0.8);
@@ -284,7 +289,7 @@ fn record_the_demo() {
 
     // solo the guitar: the other tracks fade
     film.click(&app, SOLO, 0.7);
-    let _ = app.update(Message::ToggleTrackSolo(TRACK));
+    let _ = app.update(Message::TrackMix(MixAction::Solo, Some(TRACK)));
     film.hold(&app, 0.7);
 
     // drag over the two measures to loop them
@@ -331,7 +336,7 @@ fn record_the_demo() {
             save_still(&film.render(&app), &still);
         }
     }
-    if let Some(player) = &mut app.audio_player {
+    if let Some(player) = app.player_mut() {
         player.stop();
     }
     film.finish();

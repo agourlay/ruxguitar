@@ -1,29 +1,72 @@
+use super::midi_sequencer::TickRate;
+use crate::audio::midi_event::EventSource;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// All MIDI track IDs, including the dedicated metronome ID. Fixed storage
-/// keeps note ownership changes allocation-free on the audio thread.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct TrackSet([u64; 4]);
+const WORDS: usize = 256 / 64;
+
+/// Every file track and the click can hold a key independently.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TrackSet {
+    tracks: [u64; WORDS],
+    metronome: bool,
+}
 
 impl TrackSet {
-    pub const EMPTY: Self = Self([0; 4]);
+    pub const EMPTY: Self = Self {
+        tracks: [0; WORDS],
+        metronome: false,
+    };
 
-    pub fn contains(self, track: u8) -> bool {
-        self.0[usize::from(track / 64)] & (1 << (track % 64)) != 0
+    pub fn contains(&self, source: EventSource) -> bool {
+        match source {
+            EventSource::Global => true,
+            EventSource::Metronome => self.metronome,
+            EventSource::Track(id) => self.tracks[usize::from(id / 64)] & (1 << (id % 64)) != 0,
+        }
     }
 
-    pub fn insert(&mut self, track: u8) {
-        self.0[usize::from(track / 64)] |= 1 << (track % 64);
+    pub fn set(&mut self, source: EventSource, active: bool) {
+        match source {
+            EventSource::Global => {}
+            EventSource::Metronome => self.metronome = active,
+            EventSource::Track(id) => {
+                let word = &mut self.tracks[usize::from(id / 64)];
+                let bit = 1 << (id % 64);
+                if active {
+                    *word |= bit;
+                } else {
+                    *word &= !bit;
+                }
+            }
+        }
     }
 
-    pub fn remove(&mut self, track: u8) {
-        self.0[usize::from(track / 64)] &= !(1 << (track % 64));
-    }
-
-    pub fn retain(&mut self, other: Self) {
-        for (word, mask) in self.0.iter_mut().zip(other.0) {
+    pub fn retain(&mut self, other: &Self) {
+        for (word, mask) in self.tracks.iter_mut().zip(other.tracks) {
             *word &= mask;
         }
+        self.metronome &= other.metronome;
+    }
+}
+
+#[derive(Default)]
+struct TrackMask([AtomicU64; WORDS]);
+
+impl TrackMask {
+    fn toggle(&self, id: usize) {
+        if let Some(word) = self.0.get(id / 64) {
+            word.fetch_xor(1 << (id % 64), Ordering::Relaxed);
+        }
+    }
+
+    fn contains(&self, id: usize) -> bool {
+        self.0
+            .get(id / 64)
+            .is_some_and(|word| word.load(Ordering::Relaxed) & (1 << (id % 64)) != 0)
+    }
+
+    fn snapshot(&self) -> [u64; WORDS] {
+        self.0.each_ref().map(|word| word.load(Ordering::Relaxed))
     }
 }
 
@@ -32,15 +75,11 @@ pub struct MidiPlayerParams {
     tempo: AtomicU32,
     tempo_percentage: AtomicU32,
     /// Bit per soloed track; when zero, no solo filtering.
-    solo_mask: AtomicU64,
-    mute_mask: AtomicU64, // bit per muted track id
+    solo_mask: TrackMask,
+    mute_mask: TrackMask, // bit per muted track id
     metronome: AtomicBool,
     count_in: AtomicBool,
     finished: AtomicBool, // the sequence ran past its last event
-    loop_enabled: AtomicBool,
-    loop_start_tick: AtomicU32,
-    loop_end_tick: AtomicU32,
-    loop_start_tempo: AtomicU32, // song tempo at the loop start, restored on each pass
     // pending count-in request: total ticks (high) | beat ticks (low), 0 = none
     count_in_request: AtomicU64,
     master_volume: AtomicU32, // f32 bits
@@ -51,45 +90,14 @@ impl MidiPlayerParams {
         Self {
             tempo: AtomicU32::new(tempo),
             tempo_percentage: AtomicU32::new(tempo_percentage),
-            solo_mask: AtomicU64::new(0),
-            mute_mask: AtomicU64::new(0),
+            solo_mask: TrackMask::default(),
+            mute_mask: TrackMask::default(),
             metronome: AtomicBool::new(false),
             count_in: AtomicBool::new(false),
             finished: AtomicBool::new(false),
-            loop_enabled: AtomicBool::new(false),
-            loop_start_tick: AtomicU32::new(0),
-            loop_end_tick: AtomicU32::new(0),
-            loop_start_tempo: AtomicU32::new(tempo),
             count_in_request: AtomicU64::new(0),
             master_volume: AtomicU32::new(1.0_f32.to_bits()),
         }
-    }
-
-    pub fn loop_enabled(&self) -> bool {
-        self.loop_enabled.load(Ordering::Relaxed)
-    }
-
-    pub fn set_loop_region(&self, start_tick: u32, end_tick: u32, start_tempo: u32) {
-        self.loop_start_tick.store(start_tick, Ordering::Relaxed);
-        self.loop_end_tick.store(end_tick, Ordering::Relaxed);
-        self.loop_start_tempo.store(start_tempo, Ordering::Relaxed);
-        self.loop_enabled.store(true, Ordering::Relaxed);
-    }
-
-    pub fn clear_loop(&self) {
-        self.loop_enabled.store(false, Ordering::Relaxed);
-    }
-
-    pub fn loop_start_tick(&self) -> u32 {
-        self.loop_start_tick.load(Ordering::Relaxed)
-    }
-
-    pub fn loop_end_tick(&self) -> u32 {
-        self.loop_end_tick.load(Ordering::Relaxed)
-    }
-
-    pub fn loop_start_tempo(&self) -> u32 {
-        self.loop_start_tempo.load(Ordering::Relaxed)
     }
 
     pub fn metronome_enabled(&self) -> bool {
@@ -132,46 +140,32 @@ impl MidiPlayerParams {
     }
 
     pub fn toggle_track_mute(&self, track_id: usize) {
-        if track_id < 64 {
-            self.mute_mask.fetch_xor(1 << track_id, Ordering::Relaxed);
-        }
+        self.mute_mask.toggle(track_id);
     }
-
     pub fn is_track_muted(&self, track_id: usize) -> bool {
-        track_id < 64 && self.mute_mask.load(Ordering::Relaxed) & (1 << track_id) != 0
+        self.mute_mask.contains(track_id)
     }
-
     pub fn toggle_track_solo(&self, track_id: usize) {
-        if track_id < 64 {
-            self.solo_mask.fetch_xor(1 << track_id, Ordering::Relaxed);
-        }
+        self.solo_mask.toggle(track_id);
     }
-
     pub fn is_track_solo(&self, track_id: usize) -> bool {
-        track_id < 64 && self.solo_mask.load(Ordering::Relaxed) & (1 << track_id) != 0
+        self.solo_mask.contains(track_id)
     }
 
-    /// One snapshot per audio buffer. Mute wins over solo. Only the
-    /// metronome toggle controls the click, even when a track is soloed.
+    /// Mute wins over solo. Only the metronome toggle controls the click.
     pub fn audible_tracks(&self) -> TrackSet {
-        use crate::audio::midi_builder::METRONOME_TRACK;
-        let solo = self.solo_mask.load(Ordering::Relaxed);
-        let mut tracks = if solo == 0 {
-            TrackSet([u64::MAX; 4])
-        } else {
-            TrackSet([solo, 0, 0, 0])
-        };
-        tracks.0[0] &= !self.mute_mask.load(Ordering::Relaxed);
-        if self.metronome_enabled() {
-            tracks.insert(METRONOME_TRACK);
-        } else {
-            tracks.remove(METRONOME_TRACK);
+        let solo = self.solo_mask.snapshot();
+        let muted = self.mute_mask.snapshot();
+        let all = solo == [0; WORDS];
+        TrackSet {
+            tracks: std::array::from_fn(|i| (if all { u64::MAX } else { solo[i] }) & !muted[i]),
+            metronome: self.metronome_enabled(),
         }
-        tracks
     }
 
     pub fn is_track_audible(&self, track_id: usize) -> bool {
-        u8::try_from(track_id).is_ok_and(|track| self.audible_tracks().contains(track))
+        u8::try_from(track_id)
+            .is_ok_and(|track| self.audible_tracks().contains(EventSource::Track(track)))
     }
 
     pub fn master_volume(&self) -> f32 {
@@ -183,12 +177,19 @@ impl MidiPlayerParams {
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
+    pub fn tick_rate(&self, sample_rate: u32) -> TickRate {
+        // A zero rate would freeze playback before the next tempo event.
+        TickRate::scaled(
+            self.tempo.load(Ordering::Relaxed).max(1),
+            self.tempo_percentage.load(Ordering::Relaxed).max(1),
+            sample_rate,
+        )
+    }
+
+    #[cfg(test)]
     pub fn adjusted_tempo(&self) -> u32 {
-        let tempo = self.tempo.load(Ordering::Relaxed);
-        let pct = self.tempo_percentage.load(Ordering::Relaxed);
-        // clamp to 1 BPM: at tempo 0 the sequencer would never advance again,
-        // freezing playback with no way to reach the next tempo change event
-        ((tempo as f32 * pct as f32 / 100.0) as u32).max(1)
+        (self.tick_rate(1).ticks_for_frames(60) / f64::from(crate::parser::model::QUARTER_TIME))
+            as u32
     }
 
     pub fn set_tempo(&self, tempo: u32) {
@@ -217,6 +218,12 @@ mod tests {
         assert_eq!(params.adjusted_tempo(), 60);
         params.set_tempo(200);
         assert_eq!(params.adjusted_tempo(), 100);
+    }
+
+    #[test]
+    fn reduced_speed_preserves_fractional_bpm() {
+        let params = MidiPlayerParams::new(121, 50);
+        assert_eq!(params.tick_rate(48_000).ticks_for_frames(48_000), 968.0);
     }
 
     #[test]
@@ -254,11 +261,19 @@ mod tests {
     }
 
     #[test]
-    fn tracks_past_the_mute_mask_cannot_be_muted() {
+    fn high_tracks_and_the_click_are_independent() {
         let params = params();
         params.toggle_track_mute(64);
-        assert!(!params.is_track_muted(64));
-        assert!(params.is_track_audible(64));
+        assert!(params.is_track_muted(64));
+        params.toggle_track_solo(255);
+        assert!(params.is_track_audible(255));
+        assert!(!params.is_track_audible(0));
+        assert!(!params.audible_tracks().contains(EventSource::Metronome));
+        params.set_metronome(true);
+        params.toggle_track_mute(255);
+        assert!(!params.is_track_audible(255));
+        assert!(params.audible_tracks().contains(EventSource::Metronome));
+        assert!(params.audible_tracks().contains(EventSource::Global));
     }
 
     #[test]
@@ -279,23 +294,5 @@ mod tests {
         assert_eq!(params.master_volume(), 0.0);
         params.set_master_volume(0.25);
         assert_eq!(params.master_volume(), 0.25);
-    }
-
-    #[test]
-    fn a_loop_region_can_be_set_and_cleared() {
-        let params = params();
-        assert!(!params.loop_enabled());
-        params.set_loop_region(960, 4800, 90);
-        assert!(params.loop_enabled());
-        assert_eq!(
-            (
-                params.loop_start_tick(),
-                params.loop_end_tick(),
-                params.loop_start_tempo()
-            ),
-            (960, 4800, 90)
-        );
-        params.clear_loop();
-        assert!(!params.loop_enabled());
     }
 }

@@ -1,37 +1,24 @@
 //! A beat and its notes: fret numbers, grace notes and effect annotations.
 
+use super::annotations::{Annotation, grace_label};
 use super::chord::{CHORD_DIAGRAM_HEIGHT, draw_chord_diagram, has_diagram};
 use super::effects::{
     ANNOTATION_TEXT_SIZE, draw_bend, draw_hammer_arc, draw_pick_stroke, draw_slide, draw_slide_in,
     draw_slide_out, draw_staccato_dot, draw_stroke_arrow, draw_tie_arc, draw_tremolo_bar,
     draw_tremolo_picking, draw_trill, draw_vibrato,
 };
+use super::geometry::BeatSlot;
 use super::layout::{
     GRACE_DIGIT_WIDTH, GRACE_GAP, NOTE_DIGIT_WIDTH, ROW_EFFECT_LINE, STRING_LINE_HEIGHT, Staff,
     grace_width,
 };
 use super::rhythm::{draw_rest, is_rest};
-use crate::parser::song_parser::{
-    Beat, BeatStrokeDirection, BendEffect, GraceEffect, HarmonicType, Note, NoteEffect, NoteType,
-    SlapEffect, SlideType,
-};
+use crate::parser::model::{Beat, BeatStrokeDirection, BendEffect, Note, NoteType, SlideType};
 use crate::ui::utils::TablatureColors;
 use iced::advanced::text::Shaping::Auto;
 use iced::widget::canvas::{Frame, Text};
 use iced::widget::text::Alignment;
-use iced::{Color, Point, Renderer};
-
-/// An effect annotation stacked above a beat, one per line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Annotation {
-    Text(&'static str),
-    /// A wavy line along the beat, like TuxGuitar's `paintVibrato`.
-    Vibrato,
-    /// "Tr" followed by a wavy line, like TuxGuitar's `paintTrill`.
-    Trill,
-    /// A small V, like TuxGuitar's `paintTremoloBar`.
-    TremoloBar,
-}
+use iced::{Point, Renderer};
 
 /// The effect annotations of a column, one per line above the staff, from
 /// `beat_x`; the wavy lines run along `span`.
@@ -103,28 +90,6 @@ pub(super) fn tied_from_note_x(
     None
 }
 
-/// Effect annotations stacked above a beat, deduplicated across its notes.
-/// Shared by the row sizing and the drawing so both agree on the height.
-pub(super) fn beat_annotations(beat: &Beat) -> Vec<Annotation> {
-    let mut annotations: Vec<Annotation> = beat
-        .notes
-        .iter()
-        .flat_map(|note| above_note_effect_annotation(&note.effect))
-        .collect();
-    annotations.sort_unstable();
-    annotations.dedup();
-    annotations
-}
-
-/// Label of a grace note: its fret, or a cross when it is dead.
-pub(super) fn grace_label(grace: &GraceEffect) -> String {
-    if grace.is_dead {
-        "x".to_string()
-    } else {
-        grace.fret.to_string()
-    }
-}
-
 /// Like TuxGuitar's `multipleBendConflicts`: with several bent notes in a
 /// beat, only the lowest-string one keeps its amplitude label, and only
 /// when all the bends start with the same movement.
@@ -140,34 +105,6 @@ pub(super) fn multiple_bend_conflicts(beat: &Beat, note: &Note, movements: &[i32
                 && other_movements.first() != movements.first()
         })
     })
-}
-
-/// A beat being drawn, with the measure around it.
-pub(super) struct BeatSlot<'a> {
-    /// The measure's beats, to reach neighbouring notes.
-    pub(super) beats: &'a [Beat],
-    /// Where each of the measure's beats starts.
-    pub(super) positions: &'a [f32],
-    pub(super) index: usize,
-    /// Room for the glyphs drawn after the note, up to the next beat's grace note.
-    pub(super) span: f32,
-    /// How much the measure was stretched from its natural width.
-    pub(super) width_scale: f32,
-    /// The color of its fret numbers: the accent when it has the focus.
-    pub(super) color: Color,
-    /// The row each of its notes is drawn on, when one differs from its
-    /// string (a drum note moved off a row already used); empty otherwise.
-    pub(super) rows: &'a [i8],
-}
-
-impl BeatSlot<'_> {
-    fn beat(&self) -> &Beat {
-        &self.beats[self.index]
-    }
-
-    pub(super) fn x(&self) -> f32 {
-        self.positions[self.index]
-    }
 }
 
 pub(super) fn draw_beat(
@@ -381,52 +318,6 @@ fn draw_note(
             );
         }
     }
-}
-
-// Similar to `https://www.tuxguitar.app/files/1.6.0/desktop/help/edit_effects.html`
-pub(super) fn above_note_effect_annotation(note_effect: &NoteEffect) -> Vec<Annotation> {
-    let mut texts: Vec<&'static str> = vec![];
-    if note_effect.accentuated_note {
-        texts.push(">");
-    }
-    if note_effect.heavy_accentuated_note {
-        texts.push("^");
-    }
-    if note_effect.palm_mute {
-        texts.push("P.M");
-    }
-    if note_effect.let_ring {
-        texts.push("L.R");
-    }
-    if note_effect.fade_in {
-        texts.push("<");
-    }
-    if let Some(harmonic) = &note_effect.harmonic {
-        match harmonic.kind {
-            HarmonicType::Natural => texts.push("N.H"),
-            HarmonicType::Artificial => texts.push("A.H"),
-            HarmonicType::Tapped => texts.push("T.H"),
-            HarmonicType::Pinch => texts.push("P.H"),
-            HarmonicType::Semi => texts.push("S.H"),
-        }
-    }
-    match note_effect.slap {
-        SlapEffect::Tapping => texts.push("T"),
-        SlapEffect::Slapping => texts.push("S"),
-        SlapEffect::Popping => texts.push("P"),
-        SlapEffect::None => {}
-    }
-    let mut annotations: Vec<Annotation> = texts.into_iter().map(Annotation::Text).collect();
-    if note_effect.vibrato {
-        annotations.push(Annotation::Vibrato);
-    }
-    if note_effect.trill.is_some() {
-        annotations.push(Annotation::Trill);
-    }
-    if note_effect.tremolo_bar.is_some() {
-        annotations.push(Annotation::TremoloBar);
-    }
-    annotations
 }
 
 pub(super) fn note_value(note: &Note) -> String {
