@@ -494,14 +494,7 @@ mod tests {
         // verify seeking works correctly with repeat-expanded events
         const FILE_PATH: &str = "test-files/John Petrucci - Damage Control (ver 6 by Feio666).gp5";
         let song = parse_gp_file(FILE_PATH).unwrap();
-        let playback_order =
-            crate::audio::playback_order::compute_playback_order(&song.measure_headers);
-
-        // build measure_playback_ticks (same logic as AudioPlayer::new)
-        let measure_playback_ticks = crate::audio::playback_order::first_playback_ticks(
-            &song.measure_headers,
-            &playback_order,
-        );
+        let timeline = crate::audio::playback_order::PlaybackTimeline::new(&song.measure_headers);
 
         let song = Rc::new(song);
         let builder = MidiBuilder::new();
@@ -510,7 +503,7 @@ mod tests {
 
         // seek to measure 5 (index 4)
         let target_measure = 4;
-        let target_tick = measure_playback_ticks[target_measure];
+        let target_tick = timeline.seek_tick(target_measure);
         assert!(
             target_tick > 0,
             "Measure 5 should have a non-zero playback tick"

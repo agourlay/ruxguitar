@@ -3,7 +3,7 @@ use iced::widget::{Id, selector};
 use iced::{Point, Size, Task, Theme, theme, window};
 
 use crate::audio::midi_player::AudioPlayer;
-use crate::audio::playback_order::compute_playback_order;
+use crate::audio::playback_order::PlaybackTimeline;
 use crate::config::{Config, SessionState};
 use crate::parser::parse_gp_data;
 use crate::ui::picker::{FilePickerError, load_file, open_file_dialog};
@@ -51,7 +51,7 @@ pub struct RuxApplication {
     theme_choice: Option<ThemeChoice>,
     /// Built once per tone: iced asks for it on every refresh.
     theme: Theme,
-    window_height: f32,
+    pub(super) window_size: Size,
     /// How big the whole window is drawn.
     ui_scale: UiScale,
     /// The zoom changed: bring the focused measure back into view once the
@@ -226,7 +226,7 @@ impl RuxApplication {
             theme_choice: None,
             theme: rux_theme(is_dark(None, theme::Mode::None)),
             // iced opens the window scaled up: its logical size stays the same
-            window_height: WINDOW_SIZE.height,
+            window_size: WINDOW_SIZE,
             ui_scale,
             refocus_after_layout: false,
             selection_drag: SelectionDrag::Idle,
@@ -494,11 +494,10 @@ impl RuxApplication {
         let track = track_selections[default_track].clone();
         // share song ownership with tablature and player
         let song_rc = Rc::new(song);
-        let playback_order = compute_playback_order(&song_rc.measure_headers);
+        let timeline = Rc::new(PlaybackTimeline::new(&song_rc.measure_headers));
         let mut prefs = self.prefs;
         if restore_session.is_none() {
             prefs.tempo = TempoSelection::default();
-            prefs.master_volume = 1.0;
         }
         let (audio_player, audio_error) = match AudioPlayer::new(
             song_rc.clone(),
@@ -507,7 +506,7 @@ impl RuxApplication {
             self.sound_font_file.clone(),
             self.current_tick.clone(),
             self.beat_notify.clone(),
-            &playback_order,
+            timeline.clone(),
         ) {
             Ok(player) => {
                 prefs.apply_to(&player);
@@ -540,9 +539,9 @@ impl RuxApplication {
             song_rc.clone(),
             default_track,
             tablature_scroll_id.clone(),
-            &playback_order,
+            timeline,
         );
-        let mut overview = TrackOverview::new(&song_rc, self.window_height);
+        let mut overview = TrackOverview::new(&song_rc, self.window_size.height);
         // its view is not known yet: the row shows once it is
         let _ = overview.follow_track(default_track);
         self.song = Some(LoadedSong {
@@ -666,11 +665,11 @@ impl RuxApplication {
             return Task::none();
         }
         // the window keeps its size on screen: no resize event tells the
-        // overview its height in the new logical pixels
-        self.window_height *= self.ui_scale.factor() / scale.factor();
+        // toolbar and overview their new logical dimensions
+        self.window_size = self.window_size * (self.ui_scale.factor() / scale.factor());
         self.ui_scale = scale;
         if let Some(song) = &mut self.song {
-            song.overview.window_resized(self.window_height);
+            song.overview.window_resized(self.window_size.height);
             self.refocus_after_layout = true;
         }
         self.persist_session();
@@ -678,20 +677,36 @@ impl RuxApplication {
         Task::batch([Task::done(Message::WindowResized), notice])
     }
 
-    /// Show another track, keeping the focused measure, and bring its row
-    /// of the overview into view.
-    fn select_track(&mut self, index: usize) -> Task<Message> {
+    /// Switch tracks at the same musical position unless a square in the
+    /// overview explicitly requested a different measure.
+    fn select_track(&mut self, index: usize, measure: Option<usize>) -> Task<Message> {
         let Some(song) = &mut self.song else {
             return Task::none();
         };
+        if index == song.track.index {
+            return match measure {
+                Some(measure) => self.focus_measure_with_scroll(measure),
+                None => self.notify_track(),
+            };
+        }
         let Some(selection) = song.tracks.get(index).cloned() else {
             return Task::none();
         };
         song.tablature.update_track(index);
         song.track = selection;
         let follow = song.overview.follow_track(index);
-        self.persist_session();
+        let scroll = if let Some(measure) = measure {
+            self.focus_measure_with_scroll(measure)
+        } else if song.tablature.measure_count() > 0 {
+            let y = song.tablature.turn_to_focused_page();
+            let id = song.tablature.scroll_id.clone();
+            self.persist_session();
+            scroll_to(id, AbsoluteOffset { x: 0.0, y })
+        } else {
+            Task::none()
+        };
         Task::batch([
+            scroll,
             follow.map_or_else(Task::none, |(id, offset)| scroll_to(id, offset)),
             self.notify_track(),
         ])
@@ -708,20 +723,15 @@ impl RuxApplication {
 
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::TrackOverviewTrack(index) => self.select_track(index),
+            Message::TrackOverviewTrack(index) => self.select_track(index, None),
             Message::NextTrack => self
                 .track_step(1)
-                .map_or_else(Task::none, |index| self.select_track(index)),
+                .map_or_else(Task::none, |index| self.select_track(index, None)),
             Message::PreviousTrack => self
                 .track_step(-1)
-                .map_or_else(Task::none, |index| self.select_track(index)),
+                .map_or_else(Task::none, |index| self.select_track(index, None)),
             Message::TrackOverviewMeasure(track, measure) => {
-                let select = if self.song.as_ref().is_some_and(|s| s.track.index != track) {
-                    self.select_track(track)
-                } else {
-                    Task::none()
-                };
-                Task::batch([select, self.focus_measure_with_scroll(measure)])
+                self.select_track(track, Some(measure))
             }
             Message::TrackOverviewScrolled(viewport) => self
                 .song
@@ -874,7 +884,7 @@ impl RuxApplication {
                 Task::none()
             }
             Message::WindowSized(size) => {
-                self.window_height = size.height;
+                self.window_size = size;
                 if let Some(song) = &mut self.song {
                     song.overview.window_resized(size.height);
                 }
@@ -1036,17 +1046,51 @@ mod demo;
 mod tests {
     use super::*;
 
-    fn app_with_demo_song() -> RuxApplication {
-        let mut app = RuxApplication::new(None, Config::in_memory(SessionState::default()));
-        let path = PathBuf::from("test-files/Demo v5.gp5");
+    fn load_song(app: &mut RuxApplication, filename: &str) {
+        let path = PathBuf::from("test-files").join(filename);
         let _ = app.update(Message::FileOpened(Ok((
             std::fs::read(&path).unwrap(),
             None,
-            "Demo v5.gp5".into(),
+            filename.into(),
             path,
         ))));
         assert!(app.audio_player.is_some());
+    }
+
+    pub(super) fn app_with_demo_song() -> RuxApplication {
+        let mut app = RuxApplication::new(None, Config::in_memory(SessionState::default()));
+        load_song(&mut app, "Demo v5.gp5");
         app
+    }
+
+    #[test]
+    fn opening_another_song_keeps_the_master_volume() {
+        let mut app = app_with_demo_song();
+        let _ = app.update(Message::MasterVolumeChanged(0.1));
+        load_song(&mut app, "Ghost - Cirice.gp5");
+        assert_eq!(
+            app.song.as_ref().unwrap().info.file_name,
+            "Ghost - Cirice.gp5"
+        );
+        assert_eq!(app.audio_player.as_ref().unwrap().master_volume(), 0.1);
+        assert_eq!(app.config.session().master_volume, 0.1);
+    }
+
+    #[test]
+    fn changing_tracks_preserves_the_beat_without_seeking() {
+        let mut app = app_with_demo_song();
+        let _ = app.update(Message::TablatureResized(Size::new(1024.0, 420.0)));
+        let _ = app.update(Message::SelectionDragStart(17, 1, Point::ORIGIN));
+        let _ = app.update(Message::SelectionDragEnd);
+        let tick = app.current_tick.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = app.update(Message::TrackOverviewTrack(1));
+        let tab = &app.song.as_ref().unwrap().tablature;
+        assert_eq!((tab.focused_measure(), tab.focused_beat()), (17, 1));
+        assert_eq!(app.config.session().beat_index, 1);
+        assert_eq!(
+            app.current_tick.load(std::sync::atomic::Ordering::Relaxed),
+            tick
+        );
     }
 
     #[test]
@@ -1094,7 +1138,7 @@ mod tests {
         let _ = app.update(Message::ZoomIn);
         assert_eq!(app.config.session().ui_scale_percentage, 110);
         // the same window holds fewer logical pixels
-        assert!((app.window_height - WINDOW_SIZE.height / 1.1).abs() < 0.01);
+        assert!((app.window_size.height - WINDOW_SIZE.height / 1.1).abs() < 0.01);
         assert!(app.refocus_after_layout);
 
         // the new layout puts the focused measure's line on top of the page
@@ -1106,7 +1150,7 @@ mod tests {
 
         let _ = app.update(Message::ZoomReset);
         assert_eq!(app.config.session().ui_scale_percentage, 100);
-        assert!((app.window_height - WINDOW_SIZE.height).abs() < 0.01);
+        assert!((app.window_size.height - WINDOW_SIZE.height).abs() < 0.01);
     }
 
     #[test]
@@ -1117,7 +1161,7 @@ mod tests {
         };
         let app = RuxApplication::new(None, Config::in_memory(session));
         assert_eq!(app.ui_scale.percentage, 200);
-        assert!((app.window_height - WINDOW_SIZE.height).abs() < f32::EPSILON);
+        assert!((app.window_size.height - WINDOW_SIZE.height).abs() < f32::EPSILON);
     }
 
     #[test]

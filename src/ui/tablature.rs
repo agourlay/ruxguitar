@@ -1,10 +1,9 @@
-use crate::audio::playback_order::playback_tick;
+use crate::audio::playback_order::PlaybackTimeline;
 use crate::parser::song_parser::Song;
 use crate::ui::application::Message;
 use crate::ui::measure::{CanvasMeasure, RowSpacing};
 use iced::widget::{Id, Row, column, scrollable};
 use iced::{Element, Length};
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 const INNER_PADDING: f32 = 10.0;
@@ -14,16 +13,18 @@ pub struct Tablature {
     pub song: Rc<Song>,
     pub track_id: usize,
     pub canvas_measures: Vec<CanvasMeasure>,
-    line_heights: Vec<f32>, // rendered height of each line, in order
-    viewport_height: f32,   // visible height of the tablature container
-    page_top_line: u32,     // line currently shown at the top of the view
+    line_heights: Vec<f32>,     // rendered height of each line, in order
+    viewport_height: f32,       // visible height of the tablature container
+    page_top_line: Option<u32>, // unknown after a track change
     focused_measure: usize,
     selection_anchor: usize,
     selection: Option<(usize, usize)>,
     pointer_drag_active: bool,
     line_tracker: LineTracker,
     pub scroll_id: Id,
-    measure_per_tick: BTreeMap<u32, u32>, // tick to measure index as u32
+    timeline: Rc<PlaybackTimeline>,
+    /// Absolute score tick, retained even on tracks with fewer beat columns.
+    focused_tick: u32,
 }
 
 impl Tablature {
@@ -31,36 +32,30 @@ impl Tablature {
         song: Rc<Song>,
         track_id: usize,
         scroll_id: Id,
-        playback_order: &[(usize, i64)],
+        timeline: Rc<PlaybackTimeline>,
     ) -> Self {
         let measure_count = song.measure_headers.len();
-        // build tick-to-measure map including expanded repeat ticks
-        let mut measure_per_tick = BTreeMap::new();
-        for (measure_index, tick_offset) in playback_order {
-            let header = &song.measure_headers[*measure_index];
-            let tick = playback_tick(header.start, *tick_offset);
-            measure_per_tick.insert(tick, *measure_index as u32);
-        }
         let mut tab = Self {
+            focused_tick: song.measure_headers.first().map_or(0, |h| h.start),
             song,
             track_id,
             canvas_measures: Vec::with_capacity(measure_count),
             line_heights: Vec::new(),
             viewport_height: 0.0,
-            page_top_line: 1,
+            page_top_line: Some(1),
             focused_measure: 0,
             selection_anchor: 0,
             selection: None,
             pointer_drag_active: false,
             line_tracker: LineTracker::default(),
             scroll_id,
-            measure_per_tick,
+            timeline,
         };
         tab.load_measures();
         tab
     }
 
-    pub fn load_measures(&mut self) {
+    fn load_measures(&mut self) {
         self.canvas_measures.clear();
 
         let syllables = lyric_syllables(&self.song, self.track_id);
@@ -141,69 +136,25 @@ impl Tablature {
         }
     }
 
-    /// The measure containing `tick`, with the tick mapped back onto the
-    /// measure's own timeline (playback repeats shift it forward).
-    fn measure_and_original_tick(&self, tick: u32) -> (usize, u32) {
-        // range scan on `measure_per_tick` to find measure index and playback start tick
-        let (playback_start, measure_index) = self
-            .measure_per_tick
-            .range(0..=tick)
-            .next_back()
-            // a tick before the first measure means playback has not reached
-            // it yet: the cursor belongs on that first measure
-            .or_else(|| self.measure_per_tick.iter().next())
-            .map(|(&event_tick, &m_id)| (event_tick, m_id as usize))
-            .unwrap_or_else(|| {
-                log::warn!("No measure index found for tick:{tick}");
-                (0, 0)
-            });
-
-        // compute tick offset between playback position and original measure position
-        let original_start = self.song.measure_headers[measure_index].start;
-        let tick_offset = i64::from(playback_start) - i64::from(original_start);
-        let original_tick = (i64::from(tick) - tick_offset).max(i64::from(original_start)) as u32;
-        (measure_index, original_tick)
-    }
-
-    /// The measure and beat column containing `tick`, i.e. the last ones
-    /// starting at or before it. A column gathers the beats of every voice
-    /// starting together, so the cursor stops on a note of any voice.
-    pub fn get_measure_beat_indexes_for_tick(&self, tick: u32) -> (usize, usize) {
-        let (measure_index, original_tick) = self.measure_and_original_tick(tick);
-        // the tick, without the playback offset, compares with the beat starts
-        let column = self
-            .canvas_measures
-            .get(measure_index)
-            .map_or(0, |canvas| canvas.column_at_tick(original_tick));
-        (measure_index, column)
-    }
-
-    /// Move the highlight to the beat at the given playback tick. Scrolling
-    /// is driven separately by [`Self::page_scroll_offset`].
+    /// Map playback repeats onto the original score, then find the beat
+    /// column at or before that tick on the selected track.
     pub fn focus_on_tick(&mut self, tick: u32) {
-        let (new_measure_id, new_beat_id) = if tick == 1 {
-            (0, 0)
-        } else {
-            self.get_measure_beat_indexes_for_tick(tick)
-        };
-        let current_focus_id = self.focused_measure;
-        let current_canvas = self.canvas_measures.get_mut(current_focus_id).unwrap();
-        if current_focus_id == new_measure_id {
-            // focus on beat id within the same measure
-            current_canvas.focus_beat(new_beat_id);
-        } else {
-            // move to next measure
-            current_canvas.toggle_focused();
-            let next_focus_id = new_measure_id;
-            if next_focus_id < self.canvas_measures.len() {
-                self.focused_measure = next_focus_id;
-                let next_canvas = self.canvas_measures.get_mut(next_focus_id).unwrap();
-                next_canvas.toggle_focused();
-                // beat notifications coalesce, so the first tick in a measure
-                // may already be past beat 0
-                next_canvas.focus_beat(new_beat_id);
-            }
+        if let Some((measure, original_tick)) =
+            self.timeline.position(&self.song.measure_headers, tick)
+            && let Some(canvas) = self.canvas_measures.get(measure)
+        {
+            self.focus_at(measure, canvas.column_at_tick(original_tick), original_tick);
         }
+    }
+
+    fn focus_at(&mut self, measure: usize, column: usize, original_tick: u32) {
+        self.focused_tick = original_tick;
+        if self.focused_measure != measure {
+            self.canvas_measures[self.focused_measure].toggle_focused();
+            self.focused_measure = measure;
+            self.canvas_measures[measure].toggle_focused();
+        }
+        self.canvas_measures[measure].focus_beat(column);
     }
 
     pub fn focus_on_measure(&mut self, new_measure_id: usize) {
@@ -211,16 +162,13 @@ impl Tablature {
     }
 
     pub fn focus_on_measure_beat(&mut self, new_measure_id: usize, beat_id: usize) {
-        let current_focus_id = self.focused_measure;
-        if current_focus_id != new_measure_id {
-            let current_canvas = self.canvas_measures.get_mut(current_focus_id).unwrap();
-            current_canvas.toggle_focused();
-            self.focused_measure = new_measure_id;
-            let next_canvas = self.canvas_measures.get_mut(new_measure_id).unwrap();
-            next_canvas.toggle_focused();
-        }
-        let canvas = self.canvas_measures.get_mut(new_measure_id).unwrap();
-        canvas.focus_beat(beat_id);
+        let Some(canvas) = self.canvas_measures.get(new_measure_id) else {
+            return;
+        };
+        let tick = canvas
+            .column_start(beat_id)
+            .unwrap_or(self.song.measure_headers[new_measure_id].start);
+        self.focus_at(new_measure_id, beat_id, tick);
     }
 
     /// Tick offset of a beat column from the start of its measure.
@@ -320,23 +268,23 @@ impl Tablature {
     /// lands on a line change, which is a natural break in the reading.
     pub fn page_scroll_offset(&mut self, measure_id: usize) -> Option<f32> {
         let line = self.line_tracker.get_line(measure_id);
-        // already reading from the top of the view
-        if line == self.page_top_line {
+        if let Some(top) = self.page_top_line
+            && (line == top || (line > top && line < top + self.visible_lines(top) - 1))
+        {
             return None;
         }
-        let last_line = self.page_top_line + self.visible_lines(self.page_top_line) - 1;
-        if line > self.page_top_line && line < last_line {
-            return None;
-        }
-        self.page_top_line = line;
-        Some(self.offset_for_line_top(line))
+        Some(self.turn_to_line(line))
     }
 
     /// Turn to the page starting on the focused measure's line, wherever
     /// the view was: after a new layout, the old offset points elsewhere.
     pub fn turn_to_focused_page(&mut self) -> f32 {
-        self.page_top_line = self.line_tracker.get_line(self.focused_measure());
-        self.offset_for_line_top(self.page_top_line)
+        self.turn_to_line(self.line_tracker.get_line(self.focused_measure()))
+    }
+
+    fn turn_to_line(&mut self, line: u32) -> f32 {
+        self.page_top_line = Some(line);
+        self.offset_for_line_top(line)
     }
 
     /// Scroll offset putting `line` at the top of the view.
@@ -420,7 +368,12 @@ impl Tablature {
     pub fn update_track(&mut self, track: usize) {
         if track != self.track_id {
             self.track_id = track;
+            // Each track has its own line breaks and heights.
+            self.page_top_line = None;
             self.load_measures();
+            if let Some(canvas) = self.canvas_measures.get_mut(self.focused_measure) {
+                canvas.focus_beat(canvas.column_at_tick(self.focused_tick));
+            }
         }
     }
 }
@@ -519,13 +472,13 @@ impl LineTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::playback_order::compute_playback_order;
     use crate::parser::song_parser_tests::parse_gp_file;
+    use std::collections::BTreeMap;
 
     fn load_tablature(width: f32, height: f32) -> Tablature {
         let song = Rc::new(parse_gp_file("test-files/Demo v5.gp5").unwrap());
-        let order = compute_playback_order(&song.measure_headers);
-        let mut tab = Tablature::new(song, 0, Id::new("test-scroll"), &order);
+        let timeline = Rc::new(PlaybackTimeline::new(&song.measure_headers));
+        let mut tab = Tablature::new(song, 0, Id::new("test-scroll"), timeline);
         tab.update_container_size(width, height);
         tab
     }
@@ -568,6 +521,45 @@ mod tests {
         assert_eq!(tab.selection_anchor(), 2);
         tab.clear_selection();
         assert!(selected_measures(&tab).is_empty());
+    }
+
+    #[test]
+    fn switching_through_a_sparser_track_keeps_the_exact_score_tick() {
+        let mut tab = load_tablature(800.0, 600.0);
+        let (measure, column, tick) = tab
+            .canvas_measures
+            .iter()
+            .enumerate()
+            .find_map(|(m, canvas)| canvas.column_start(1).map(|tick| (m, 1, tick)))
+            .unwrap();
+        tab.focus_on_measure_beat(measure, column);
+        let sparse_track = (1..tab.song.tracks.len()).find(|&track| {
+            tab.update_track(track);
+            tab.canvas_measures[measure].column_start(tab.focused_beat()) != Some(tick)
+        });
+        assert!(sparse_track.is_some());
+        tab.update_track(0);
+        assert_eq!(
+            (tab.focused_measure(), tab.focused_beat()),
+            (measure, column)
+        );
+    }
+
+    #[test]
+    fn jumping_to_the_same_line_on_another_track_recomputes_the_scroll() {
+        let mut tab = load_tablature(800.0, 600.0);
+        tab.focus_on_measure(17);
+        tab.turn_to_focused_page();
+        let line = tab.line_tracker.get_line(17);
+        tab.update_track(1);
+        let target = (0..tab.measure_count())
+            .find(|&m| tab.line_tracker.get_line(m) == line)
+            .unwrap();
+        tab.focus_on_measure(target);
+        assert_eq!(
+            tab.page_scroll_offset(target),
+            Some(tab.offset_for_line_top(line))
+        );
     }
 
     #[test]
@@ -698,7 +690,7 @@ mod tests {
         assert!((offset - tab.offset_for_line_top(line)).abs() < f32::EPSILON);
 
         // the played line is now the top one, and the view settles again
-        assert_eq!(tab.page_top_line, line);
+        assert_eq!(tab.page_top_line, Some(line));
         assert_eq!(tab.page_scroll_offset(last_line_measure), None);
     }
 

@@ -1,5 +1,45 @@
 use crate::parser::song_parser::{MeasureHeader, QUARTER_TIME};
 
+/// Shared by the score cursor and count-in. Each visit to a repeated
+/// measure has its own playback start, even across alternate endings.
+pub struct PlaybackTimeline {
+    pub(super) order: Vec<(usize, i64)>,
+    pub(super) first_occurrences: Vec<Option<u32>>,
+}
+
+impl PlaybackTimeline {
+    pub fn new(headers: &[MeasureHeader]) -> Self {
+        let order = compute_playback_order(headers);
+        let first_occurrences = first_occurrence_ticks(headers, &order);
+        Self {
+            order,
+            first_occurrences,
+        }
+    }
+
+    /// Seek to the first visit. An unused ending falls back to the
+    /// nearest preceding measure that plays.
+    pub fn seek_tick(&self, measure: usize) -> u32 {
+        self.first_occurrences[..=measure]
+            .iter()
+            .rev()
+            .find_map(|&tick| tick)
+            .unwrap_or(0)
+    }
+
+    /// The measure and original score tick at this playback position.
+    /// Before playback begins, use the start of the first played measure.
+    pub fn position(&self, headers: &[MeasureHeader], tick: u32) -> Option<(usize, u32)> {
+        let next = self.order.partition_point(|&(measure, offset)| {
+            playback_tick(headers[measure].start, offset) <= tick
+        });
+        let &(measure, offset) = self.order.get(next.saturating_sub(1))?;
+        let start = headers[measure].start;
+        let elapsed = tick.saturating_sub(playback_tick(start, offset));
+        Some((measure, start.saturating_add(elapsed)))
+    }
+}
+
 /// Compute the playback order of measures, expanding repeats and alternative endings.
 ///
 /// Used by the MIDI builder to generate events at the correct ticks,
@@ -92,10 +132,7 @@ pub fn playback_tick(original_tick: u32, tick_offset: i64) -> u32 {
 
 /// First playback tick of each measure, `None` for measures the playback
 /// never reaches (e.g. an alternative ending whose repetition never occurs).
-pub fn first_occurrence_ticks(
-    headers: &[MeasureHeader],
-    order: &[(usize, i64)],
-) -> Vec<Option<u32>> {
+fn first_occurrence_ticks(headers: &[MeasureHeader], order: &[(usize, i64)]) -> Vec<Option<u32>> {
     let mut first_ticks: Vec<Option<u32>> = vec![None; headers.len()];
     for &(measure_index, tick_offset) in order {
         let slot = &mut first_ticks[measure_index];
@@ -104,25 +141,6 @@ pub fn first_occurrence_ticks(
         }
     }
     first_ticks
-}
-
-/// First playback tick of each measure, used for seeking.
-///
-/// Measures the playback never reaches (e.g. an alternative ending whose
-/// repetition never occurs) fall back to the first playback tick of the
-/// closest preceding played measure.
-pub fn first_playback_ticks(headers: &[MeasureHeader], order: &[(usize, i64)]) -> Vec<u32> {
-    // carry forward over never-played measures
-    let mut carried = 0;
-    first_occurrence_ticks(headers, order)
-        .into_iter()
-        .map(|tick| {
-            if let Some(tick) = tick {
-                carried = tick;
-            }
-            carried
-        })
-        .collect()
 }
 
 /// A loop over a measure selection, on the playback timeline.
@@ -305,12 +323,12 @@ mod tests {
             },
             make_header(960 + measure_len * 3, false, 0),
         ];
-        let order = compute_playback_order(&headers);
-        let indices: Vec<usize> = order.iter().map(|(i, _)| *i).collect();
+        let timeline = PlaybackTimeline::new(&headers);
+        let indices: Vec<usize> = timeline.order.iter().map(|(i, _)| *i).collect();
         assert_eq!(indices, vec![0, 1, 0, 3]);
 
         // seeking to the never-played M2 falls back to M1's first playback tick
-        let first_ticks = first_playback_ticks(&headers, &order);
+        let first_ticks: Vec<_> = (0..headers.len()).map(|m| timeline.seek_tick(m)).collect();
         assert_eq!(first_ticks, vec![960, 4800, 4800, 12480]);
     }
 

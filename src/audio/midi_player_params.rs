@@ -1,5 +1,32 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+/// All MIDI track IDs, including the dedicated metronome ID. Fixed storage
+/// keeps note ownership changes allocation-free on the audio thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TrackSet([u64; 4]);
+
+impl TrackSet {
+    pub const EMPTY: Self = Self([0; 4]);
+
+    pub fn contains(self, track: u8) -> bool {
+        self.0[usize::from(track / 64)] & (1 << (track % 64)) != 0
+    }
+
+    pub fn insert(&mut self, track: u8) {
+        self.0[usize::from(track / 64)] |= 1 << (track % 64);
+    }
+
+    pub fn remove(&mut self, track: u8) {
+        self.0[usize::from(track / 64)] &= !(1 << (track % 64));
+    }
+
+    pub fn retain(&mut self, other: Self) {
+        for (word, mask) in self.0.iter_mut().zip(other.0) {
+            *word &= mask;
+        }
+    }
+}
+
 /// Playback parameters shared lock-free between UI and audio callback.
 pub struct MidiPlayerParams {
     tempo: AtomicU32,
@@ -124,16 +151,27 @@ impl MidiPlayerParams {
         track_id < 64 && self.solo_mask.load(Ordering::Relaxed) & (1 << track_id) != 0
     }
 
-    /// Like TuxGuitar's `shouldSend`: mute wins, then solo excludes the rest.
+    /// One snapshot per audio buffer. Mute wins over solo. Only the
+    /// metronome toggle controls the click, even when a track is soloed.
+    pub fn audible_tracks(&self) -> TrackSet {
+        use crate::audio::midi_builder::METRONOME_TRACK;
+        let solo = self.solo_mask.load(Ordering::Relaxed);
+        let mut tracks = if solo == 0 {
+            TrackSet([u64::MAX; 4])
+        } else {
+            TrackSet([solo, 0, 0, 0])
+        };
+        tracks.0[0] &= !self.mute_mask.load(Ordering::Relaxed);
+        if self.metronome_enabled() {
+            tracks.insert(METRONOME_TRACK);
+        } else {
+            tracks.remove(METRONOME_TRACK);
+        }
+        tracks
+    }
+
     pub fn is_track_audible(&self, track_id: usize) -> bool {
-        if self.is_track_muted(track_id) {
-            return false;
-        }
-        let solo_mask = self.solo_mask.load(Ordering::Relaxed);
-        if solo_mask != 0 {
-            return track_id < 64 && solo_mask & (1 << track_id) != 0;
-        }
-        true
+        u8::try_from(track_id).is_ok_and(|track| self.audible_tracks().contains(track))
     }
 
     pub fn master_volume(&self) -> f32 {

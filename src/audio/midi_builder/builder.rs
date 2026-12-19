@@ -33,7 +33,7 @@ const SLIDE_IN_OUT_STEP: u32 = QUARTER_TIME / 32;
 const CC_BANK_SELECT: i32 = 0x00;
 const CC_VOLUME: i32 = 0x07;
 const CC_PAN: i32 = 0x0A;
-const CC_EXPRESSION: i32 = 0x0B;
+pub const CC_EXPRESSION: i32 = 0x0B;
 const CC_REVERB: i32 = 0x5B;
 const CC_CHORUS: i32 = 0x5D;
 
@@ -47,7 +47,7 @@ pub const METRONOME_KEYS: [i32; 3] = [75, 76, 77];
 const PERCUSSION_CHANNEL: u8 = 9;
 const METRONOME_CHANNEL: i32 = PERCUSSION_CHANNEL as i32;
 /// The synthesizer's channel count.
-const MAX_CHANNELS: u8 = 16;
+pub const MAX_CHANNELS: u8 = 16;
 pub const METRONOME_VELOCITY: i16 = 127;
 
 pub struct MidiBuilder {

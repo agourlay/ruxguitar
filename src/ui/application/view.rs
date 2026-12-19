@@ -21,6 +21,10 @@ use super::app::{Message, RuxApplication};
 
 /// Vertical space between the control bar, tablature and status bar.
 const SECTION_SPACING: f32 = 20.0;
+/// Below this width the transport and playback settings need separate rows.
+const TWO_ROWS: f32 = 960.0;
+/// Leave room for the slider and toggles even at 300% zoom.
+const SHORT_LABELS: f32 = 520.0;
 
 impl RuxApplication {
     pub(super) fn view(&self) -> Element<'_, Message> {
@@ -57,12 +61,14 @@ impl RuxApplication {
                     self.track_sounds(song.tracks.len()),
                 )
             });
+            let compact = self.window_size.width < TWO_ROWS || self.window_size.height < 500.0;
+            let show_status = self.window_size.height >= 350.0;
             column![self.control_bar(), tablature]
                 .push(overview)
-                .push(rule::horizontal(1))
-                .push(self.status_bar())
-                .spacing(SECTION_SPACING)
-                .padding(10)
+                .push(show_status.then(|| rule::horizontal(1)))
+                .push(show_status.then(|| self.status_bar(compact)))
+                .spacing(if compact { 6.0 } else { SECTION_SPACING })
+                .padding(if compact { 6 } else { 10 })
                 .into()
         };
 
@@ -102,18 +108,24 @@ impl RuxApplication {
             .song
             .is_some()
             .then(|| action_gated(close_icon(), "Close tab", Some(Message::CloseTab), false));
-        let controls = row![
-            row![open_file].push(close_tab).spacing(10),
-            horizontal(),
-            self.transport_controls(),
-            horizontal(),
-            self.playback_settings(),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+        let files = row![open_file].push(close_tab).spacing(10);
+        let two_rows = self.song.is_some() && self.window_size.width < TWO_ROWS;
+        let transport = row![files, horizontal(), self.transport_controls()]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        let controls: Element<Message> = if two_rows {
+            column![transport, self.playback_settings()]
+                .spacing(6)
+                .into()
+        } else {
+            transport
+                .push(horizontal())
+                .push(self.playback_settings())
+                .into()
+        };
 
         container(controls)
-            .padding(10)
+            .padding(if two_rows { 6 } else { 10 })
             .style(|theme: &Theme| container::Style {
                 // a muted border that reads on either theme tone
                 border: Border::default()
@@ -141,6 +153,13 @@ impl RuxApplication {
             .as_ref()
             .map(|song| {
                 let tablature = &song.tablature;
+                if self.window_size.width < SHORT_LABELS {
+                    return format!(
+                        "{}/{}",
+                        tablature.focused_measure() + 1,
+                        tablature.measure_count()
+                    );
+                }
                 position_label(
                     &tablature.song.measure_headers,
                     tablature.focused_measure(),
@@ -148,7 +167,8 @@ impl RuxApplication {
                 )
             })
             .unwrap_or_default();
-        row![play_button, stop_button, text(counter).size(14)]
+        row![play_button, stop_button]
+            .push((self.window_size.width >= 340.0).then(|| text(counter).size(14)))
             .spacing(10)
             .align_y(Alignment::Center)
             .into()
@@ -182,29 +202,43 @@ impl RuxApplication {
             .audio_player
             .as_ref()
             .map_or(self.prefs.master_volume, AudioPlayer::master_volume);
+        let short = self.window_size.width < SHORT_LABELS;
         let volume_slider = slider(0.0..=1.0, current_volume, Message::MasterVolumeChanged)
             .step(0.01_f32)
-            .width(100);
+            .width(if self.window_size.width < TWO_ROWS {
+                Length::Fill
+            } else {
+                Length::Fixed(100.0)
+            });
 
-        row![
-            text("Tempo").size(14),
-            tempo_percentage,
-            text("Volume").size(14),
-            volume_slider,
-            metronome_mode,
-            count_in_mode,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
+        row![]
+            .push((!short).then(|| text("Tempo").size(14)))
+            .push(tempo_percentage)
+            .push(text(if short { "Vol" } else { "Volume" }).size(14))
+            .push(volume_slider)
+            .push(metronome_mode)
+            .push(count_in_mode)
+            .spacing(if short { 6 } else { 10 })
+            .align_y(Alignment::Center)
+            .into()
     }
 
     /// The bar under the tablature: title, metadata and file format.
-    fn status_bar(&self) -> Element<'_, Message> {
+    fn status_bar(&self, compact: bool) -> Element<'_, Message> {
         let song_info = self.song.as_ref().map(|song| &song.info);
         let title_line = song_info
             .map(SongDisplayInfo::title_line)
             .unwrap_or_default();
+        if compact {
+            return container(
+                text(title_line)
+                    .size(14)
+                    .shaping(Auto)
+                    .wrapping(text::Wrapping::None),
+            )
+            .clip(true)
+            .into();
+        }
         let metadata_line = song_info
             .and_then(SongDisplayInfo::metadata_line)
             .unwrap_or_default();

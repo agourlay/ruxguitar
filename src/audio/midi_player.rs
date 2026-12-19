@@ -1,15 +1,15 @@
-use crate::audio::midi_builder::{
-    METRONOME_KEYS, METRONOME_TRACK, METRONOME_VELOCITY, MidiBuilder,
-};
+mod output;
+
+use crate::audio::midi_builder::{METRONOME_KEYS, METRONOME_VELOCITY, MidiBuilder};
 use crate::audio::midi_event::{FIRST_TICK, MidiEvent, MidiEventType};
 use crate::audio::midi_player_params::MidiPlayerParams;
 use crate::audio::midi_sequencer::{MidiSequencer, TickRate};
 use crate::audio::playback_order::{
-    MeasureLoop, first_occurrence_ticks, first_playback_ticks, measure_loop_tick_range,
-    playback_tick,
+    MeasureLoop, PlaybackTimeline, measure_loop_tick_range, playback_tick,
 };
 use crate::parser::song_parser::Song;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use output::MidiOutput;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::fs::File;
 use std::path::PathBuf;
@@ -33,17 +33,14 @@ pub struct AudioPlayer {
     sequencer: Arc<Mutex<MidiSequencer>>,
     /// Lock-free playback parameters.
     player_params: Arc<MidiPlayerParams>,
-    synthesizer: Arc<Mutex<Synthesizer>>,
+    synthesizer: Arc<Mutex<MidiOutput>>,
     sound_font: Arc<SoundFont>,
     /// Latest tick reached by the audio callback, and the UI wake-up signal.
     current_tick: Arc<AtomicU32>,
     beat_notify: Arc<Notify>,
     /// Where the song starts playing: the first tick of its first measure.
     start_tick: u32,
-    /// First playback tick per measure, for seeking.
-    measure_playback_ticks: Vec<u32>,
-    /// First playback tick per measure, `None` when it is never played.
-    measure_first_occurrences: Vec<Option<u32>>,
+    timeline: Rc<PlaybackTimeline>,
 }
 
 impl AudioPlayer {
@@ -54,14 +51,12 @@ impl AudioPlayer {
         sound_font_file: Option<PathBuf>,
         current_tick: Arc<AtomicU32>,
         beat_notify: Arc<Notify>,
-        playback_order: &[(usize, i64)],
+        timeline: Rc<PlaybackTimeline>,
     ) -> Result<Self, AudioPlayerError> {
         let player_params = Arc::new(MidiPlayerParams::new(song_tempo, tempo_percentage));
 
+        let playback_order = &timeline.order;
         let events = MidiBuilder::new().build_for_song_with_order(&song, playback_order);
-        let measure_playback_ticks = first_playback_ticks(&song.measure_headers, playback_order);
-        let measure_first_occurrences =
-            first_occurrence_ticks(&song.measure_headers, playback_order);
 
         let sound_font = if let Some(ref sound_font_file) = sound_font_file {
             let mut sf2 = File::open(sound_font_file).map_err(|e| {
@@ -90,7 +85,7 @@ impl AudioPlayer {
         let mut sequencer = MidiSequencer::new(events);
         sequencer.set_tick(start_tick);
 
-        let synthesizer = Arc::new(Mutex::new(synthesizer));
+        let synthesizer = Arc::new(Mutex::new(MidiOutput::new(synthesizer)));
         let sequencer = Arc::new(Mutex::new(sequencer));
         Ok(Self {
             is_playing: false,
@@ -103,8 +98,7 @@ impl AudioPlayer {
             current_tick,
             beat_notify,
             start_tick,
-            measure_playback_ticks,
-            measure_first_occurrences,
+            timeline,
         })
     }
 
@@ -151,14 +145,11 @@ impl AudioPlayer {
     /// Ask for a count-in over the measure currently under the cursor.
     fn request_count_in(&self) {
         let current_tick = self.current_tick.load(Ordering::Relaxed);
-        // the measure whose first playback tick the cursor has reached
-        let measure_id = self
-            .measure_playback_ticks
-            .partition_point(|&t| t <= current_tick)
-            .saturating_sub(1);
-        let Some(header) = self.song.measure_headers.get(measure_id) else {
+        let headers = &self.song.measure_headers;
+        let Some((measure_id, _)) = self.timeline.position(headers, current_tick) else {
             return;
         };
+        let header = &headers[measure_id];
         let beat_ticks = header.time_signature.denominator.time();
         let total_ticks = u32::from(header.time_signature.numerator) * beat_ticks;
         self.player_params.request_count_in(total_ticks, beat_ticks);
@@ -191,7 +182,7 @@ impl AudioPlayer {
     pub fn set_measure_loop(&self, start_measure: usize, end_measure: usize) -> Option<usize> {
         let Some(measure_loop) = measure_loop_tick_range(
             &self.song.measure_headers,
-            &self.measure_first_occurrences,
+            &self.timeline.first_occurrences,
             start_measure,
             end_measure,
         ) else {
@@ -225,12 +216,15 @@ impl AudioPlayer {
         self.player_params.set_master_volume(volume);
     }
 
-    /// Cut all sounding notes and recenter the pitch wheel: leaving it mid-bend
-    /// would keep later notes out of tune (the bend range RPN is preserved).
-    fn silence_synthesizer(&self) {
-        let mut synthesizer_guard = self.synthesizer.lock().unwrap();
-        synthesizer_guard.note_off_all(false);
-        synthesizer_guard.reset_all_controllers();
+    /// Keep the callback from playing the new tick before we have cleared
+    /// the previous notes and controllers. Lock in the same order as render.
+    fn seek(&self, tick: u32, tempo: u32, cursor: u32) {
+        let mut sequencer = self.sequencer.lock().unwrap();
+        sequencer.set_tick(tick);
+        self.synthesizer.lock().unwrap().silence();
+        self.player_params.set_finished(false);
+        self.player_params.set_tempo(tempo);
+        self.current_tick.store(cursor, Ordering::Relaxed);
     }
 
     pub fn stop(&mut self) {
@@ -243,17 +237,9 @@ impl AudioPlayer {
         }
         self.is_playing = false;
 
-        self.sequencer.lock().unwrap().set_tick(self.start_tick);
-        self.player_params.set_finished(false);
-        // back to the tempo the song starts at: no event restores it
-        self.player_params.set_tempo(self.song.tempo.value);
-        self.silence_synthesizer();
-
-        // reset the UI cursor to the first playable tick so the measure lookup resolves cleanly
-        self.current_tick.store(FIRST_TICK, Ordering::Relaxed);
-        self.beat_notify.notify_one();
-
         self.stream.take();
+        self.seek(self.start_tick, self.song.tempo.value, FIRST_TICK);
+        self.beat_notify.notify_one();
     }
 
     /// Toggle play/pause. Returns an error message if playback fails.
@@ -308,18 +294,8 @@ impl AudioPlayer {
     pub fn focus_measure_at(&self, measure_id: usize, beat_tick_offset: u32) {
         log::debug!("Focus audio player on measure:{measure_id} (+{beat_tick_offset} ticks)");
         let measure = &self.song.measure_headers[measure_id];
-        let measure_start_tick = self.measure_playback_ticks[measure_id] + beat_tick_offset;
-
-        self.sequencer.lock().unwrap().set_tick(measure_start_tick);
-        self.player_params.set_finished(false);
-
-        // keep the cursor tick in sync: the count-in looks up the measure
-        // (and its time signature) through it
-        self.current_tick
-            .store(measure_start_tick, Ordering::Relaxed);
-
-        self.silence_synthesizer();
-        self.player_params.set_tempo(measure.tempo.value);
+        let tick = self.timeline.seek_tick(measure_id) + beat_tick_offset;
+        self.seek(tick, measure.tempo.value, tick);
     }
 }
 
@@ -327,7 +303,7 @@ impl AudioPlayer {
 fn play_events(
     events: &[MidiEvent],
     tick: u32,
-    synthesizer_guard: &mut Synthesizer,
+    output: &mut MidiOutput,
     player_params: &MidiPlayerParams,
     current_tick: &AtomicU32,
     beat_notify: &Notify,
@@ -340,62 +316,12 @@ fn play_events(
         current_tick.store(tick, Ordering::Release);
         beat_notify.notify_one();
     }
-    for midi_event in events {
-        // mute/solo filtering, like TuxGuitar's shouldSend: new
-        // notes and channel messages of inaudible tracks are
-        // skipped, note-offs always pass so nothing gets stuck,
-        // and the setup events at FIRST_TICK are never filtered;
-        // metronome clicks are gated solely on their toggle
-        let audible = if midi_event.track == Some(METRONOME_TRACK) {
-            player_params.metronome_enabled()
+    for event in events {
+        if let MidiEventType::TempoChange(tempo) = event.event {
+            log::debug!("Tempo changed to {tempo}");
+            player_params.set_tempo(tempo);
         } else {
-            midi_event.tick == FIRST_TICK
-                || midi_event
-                    .track
-                    .is_none_or(|t| player_params.is_track_audible(usize::from(t)))
-        };
-        match midi_event.event {
-            MidiEventType::NoteOn(channel, key, velocity) => {
-                if !audible {
-                    continue;
-                }
-                log::debug!(
-                    "[{}] Note on: channel={}, key={}, velocity={}",
-                    midi_event.tick,
-                    channel,
-                    key,
-                    velocity
-                );
-                synthesizer_guard.note_on(channel, key, i32::from(velocity));
-            }
-            MidiEventType::NoteOff(channel, key) => {
-                log::debug!(
-                    "[{}] Note off: channel={}, key={}",
-                    midi_event.tick,
-                    channel,
-                    key
-                );
-                synthesizer_guard.note_off(channel, key);
-            }
-            MidiEventType::TempoChange(tempo) => {
-                // debug level: runs on the real-time audio thread
-                log::debug!("Tempo changed to {tempo}");
-                player_params.set_tempo(tempo);
-            }
-            MidiEventType::MidiMessage(channel, command, data1, data2) => {
-                if !audible {
-                    continue;
-                }
-                log::debug!(
-                    "[{}] Midi message: channel={}, command={}, data1={}, data2={}",
-                    midi_event.tick,
-                    channel,
-                    command,
-                    data1,
-                    data2
-                );
-                synthesizer_guard.process_midi_message(channel, command, data1, data2);
-            }
+            output.send(event);
         }
     }
 }
@@ -419,7 +345,7 @@ pub enum AudioPlayerError {
 fn new_output_stream(
     sequencer: Arc<Mutex<MidiSequencer>>,
     player_params: Arc<MidiPlayerParams>,
-    synthesizer: Arc<Mutex<Synthesizer>>,
+    synthesizer: Arc<Mutex<MidiOutput>>,
     sound_font: Arc<SoundFont>,
     current_tick: Arc<AtomicU32>,
     beat_notify: Arc<Notify>,
@@ -446,12 +372,14 @@ fn new_output_stream(
     log::info!("Audio output stream config: {stream_config:?}");
 
     {
+        let sequencer_guard = sequencer.lock().unwrap();
         let mut synthesizer_guard = synthesizer.lock().unwrap();
-        if synthesizer_guard.get_sample_rate() != sample_rate as i32 {
+        if synthesizer_guard.synth.get_sample_rate() != sample_rate as i32 {
             // A newly opened device can use a different sample rate.
-            *synthesizer_guard = AudioPlayer::make_synthesizer(sound_font, sample_rate)?;
+            *synthesizer_guard =
+                MidiOutput::new(AudioPlayer::make_synthesizer(sound_font, sample_rate)?);
         }
-        prime_synthesizer(&sequencer.lock().unwrap(), &mut synthesizer_guard);
+        prime_synthesizer(&sequencer_guard, &mut synthesizer_guard.synth);
     }
 
     let mut renderer = StreamRenderer::new(
@@ -533,7 +461,7 @@ impl CountIn {
 struct StreamRenderer {
     sequencer: Arc<Mutex<MidiSequencer>>,
     player_params: Arc<MidiPlayerParams>,
-    synthesizer: Arc<Mutex<Synthesizer>>,
+    synthesizer: Arc<Mutex<MidiOutput>>,
     current_tick: Arc<AtomicU32>,
     beat_notify: Arc<Notify>,
     /// Render buffers, reused across calls.
@@ -550,7 +478,7 @@ impl StreamRenderer {
     fn new(
         sequencer: Arc<Mutex<MidiSequencer>>,
         player_params: Arc<MidiPlayerParams>,
-        synthesizer: Arc<Mutex<Synthesizer>>,
+        synthesizer: Arc<Mutex<MidiOutput>>,
         current_tick: Arc<AtomicU32>,
         beat_notify: Arc<Notify>,
         sample_rate: u32,
@@ -595,6 +523,8 @@ impl StreamRenderer {
         let mut sequencer_guard = self.sequencer.lock().unwrap();
         let mut synthesizer_guard = self.synthesizer.lock().unwrap();
 
+        synthesizer_guard.set_audible(player_params.audible_tracks());
+
         // a pending count-in clicks through one measure before playback
         if let Some((total_ticks, beat_ticks)) = player_params.take_count_in_request() {
             self.count_in.start(total_ticks, beat_ticks);
@@ -606,10 +536,14 @@ impl StreamRenderer {
             if self.count_in.advance(ticks) {
                 // same layered click as the metronome
                 for key in METRONOME_KEYS {
-                    synthesizer_guard.note_on(9, key, i32::from(METRONOME_VELOCITY));
+                    synthesizer_guard
+                        .synth
+                        .note_on(9, key, i32::from(METRONOME_VELOCITY));
                 }
             }
-            synthesizer_guard.render(&mut self.left[..frames], &mut self.right[..frames]);
+            synthesizer_guard
+                .synth
+                .render(&mut self.left[..frames], &mut self.right[..frames]);
         } else {
             let loop_range = player_params
                 .loop_enabled()
@@ -637,7 +571,7 @@ impl StreamRenderer {
                 let rate = TickRate::new(player_params.adjusted_tempo(), self.sample_rate);
                 let count = sequencer_guard.frames_until_event(frames - rendered, rate, loop_range);
                 let end = rendered + count;
-                synthesizer_guard.render(
+                synthesizer_guard.synth.render(
                     &mut self.left[rendered..end],
                     &mut self.right[rendered..end],
                 );
@@ -656,8 +590,7 @@ impl StreamRenderer {
                     );
                 }
                 if let Some(range) = step.restart {
-                    synthesizer_guard.note_off_all(false);
-                    synthesizer_guard.reset_all_controllers();
+                    synthesizer_guard.silence();
                     player_params.set_tempo(player_params.loop_start_tempo());
                     player_params.set_finished(false);
                     play_events(
@@ -869,12 +802,9 @@ mod tests {
                 break;
             };
             for midi_event in events {
-                // same gating as the audio callback
-                let audible = if midi_event.track == Some(METRONOME_TRACK) {
-                    params.metronome_enabled()
-                } else {
-                    true
-                };
+                let audible = midi_event
+                    .track
+                    .is_some_and(|track| params.audible_tracks().contains(track));
                 if audible && matches!(midi_event.event, MidiEventType::NoteOn(9, 75, _)) {
                     clicks += 1;
                 }
@@ -898,9 +828,9 @@ mod tests {
         StreamRenderer::new(
             Arc::new(Mutex::new(sequence)),
             Arc::new(MidiPlayerParams::new(120, 100)),
-            Arc::new(Mutex::new(
+            Arc::new(Mutex::new(MidiOutput::new(
                 AudioPlayer::make_synthesizer(font.clone(), sample_rate).unwrap(),
-            )),
+            ))),
             Arc::new(AtomicU32::new(0)),
             Arc::new(Notify::new()),
             sample_rate,
@@ -913,6 +843,128 @@ mod tests {
             callback: cpal::StreamInstant::from_millis(callback_ms),
             playback: cpal::StreamInstant::from_millis(playback_ms),
         }
+    }
+
+    #[test]
+    fn a_muted_note_cannot_release_another_track_on_the_same_key() {
+        let font = test_sound_font();
+        let render = |muted: bool, unmute_before_release: bool| {
+            let mut events = vec![MidiEvent::new_note_on(1000, 0, 60, 100, 0)];
+            if muted {
+                events.extend([
+                    MidiEvent::new_note_on(1000, 1, 60, 100, 0),
+                    MidiEvent::new_note_off(1300, 1, 60, 0),
+                ]);
+            }
+            events.push(MidiEvent::new_note_off(2600, 0, 60, 0));
+            let mut renderer = test_renderer(&font, 48_000, events);
+            renderer.player_params.toggle_track_mute(1);
+            // 100 ms at 120 BPM advances 192 ticks.
+            renderer.render(&mut [0.0; 9600], timestamp(0, 0));
+            if unmute_before_release {
+                renderer.player_params.toggle_track_mute(1);
+            }
+            let mut samples = vec![0.0; 48_000];
+            renderer.render(&mut samples, timestamp(100, 100));
+            samples
+        };
+        let reference = render(false, false);
+        assert!(reference[24_000..].iter().any(|&s| s != 0.0));
+        assert!(render(true, false) == reference);
+        assert!(render(true, true) == reference);
+    }
+
+    #[test]
+    fn muting_one_of_two_tracks_holding_a_key_preserves_the_other() {
+        let font = test_sound_font();
+        let render = |mute| {
+            let events = vec![
+                MidiEvent::new_note_on(1000, 0, 60, 100, 0),
+                MidiEvent::new_note_on(1000, 1, 60, 100, 0),
+                MidiEvent::new_note_off(1300, 1, 60, 0),
+                MidiEvent::new_note_off(1800, 0, 60, 0),
+            ];
+            let mut renderer = test_renderer(&font, 48_000, events);
+            renderer.render(&mut [0.0; 9600], timestamp(0, 0));
+            if mute {
+                renderer.player_params.toggle_track_mute(1);
+            }
+            let mut samples = vec![0.0; 96_000];
+            renderer.render(&mut samples, timestamp(100, 100));
+            samples
+        };
+        let reference = render(false);
+        assert!(render(true) == reference);
+        // The key continues to sound until the last owner releases it.
+        let energy = |slice: &[f32]| slice.iter().map(|x| x * x).sum::<f32>();
+        assert!(energy(&reference[24_000..28_000]) > 10.0 * energy(&reference[92_000..]));
+    }
+
+    #[test]
+    fn mute_and_solo_restore_pitch_and_expression_before_the_next_note() {
+        let font = test_sound_font();
+        let render = |solo: bool, effects: bool| {
+            let mut events = Vec::new();
+            if effects {
+                events.extend([
+                    MidiEvent::new_midi_message(1000, 0, 0, 0xE0, 0, 110),
+                    MidiEvent::new_midi_message(1000, 0, 0, 0xB0, 11, 40),
+                    MidiEvent::new_midi_message(1300, 0, 0, 0xE0, 0, 64),
+                    MidiEvent::new_midi_message(1300, 0, 0, 0xB0, 11, 127),
+                ]);
+            }
+            events.push(MidiEvent::new_note_on(1500, 0, 60, 100, 0));
+            let mut renderer = test_renderer(&font, 48_000, events);
+            let toggle = |params: &MidiPlayerParams| {
+                if solo {
+                    params.toggle_track_solo(1);
+                } else {
+                    params.toggle_track_mute(0);
+                }
+            };
+            renderer.render(&mut [0.0; 9600], timestamp(0, 0));
+            toggle(&renderer.player_params);
+            renderer.render(&mut [0.0; 9600], timestamp(100, 100));
+            toggle(&renderer.player_params);
+            let mut samples = vec![0.0; 9600];
+            renderer.render(&mut samples, timestamp(200, 200));
+            samples
+        };
+        let reference = render(false, false);
+        assert!(reference.iter().any(|&s| s != 0.0));
+        assert!(render(false, true) == reference);
+        assert!(render(true, true) == reference);
+    }
+
+    #[test]
+    fn unmuting_does_not_let_old_resets_override_another_tracks_effects() {
+        let font = test_sound_font();
+        let render = |late_resets| {
+            let mut events = vec![
+                MidiEvent::new_midi_message(1000, 0, 0, 0xE0, 0, 90),
+                MidiEvent::new_midi_message(1000, 0, 0, 0xB0, 11, 40),
+                MidiEvent::new_midi_message(1300, 1, 0, 0xE0, 0, 110),
+                MidiEvent::new_midi_message(1300, 1, 0, 0xB0, 11, 60),
+            ];
+            if late_resets {
+                events.extend([
+                    MidiEvent::new_midi_message(1400, 0, 0, 0xE0, 0, 64),
+                    MidiEvent::new_midi_message(1400, 0, 0, 0xB0, 11, 127),
+                ]);
+            }
+            events.push(MidiEvent::new_note_on(1500, 1, 60, 100, 0));
+            let mut renderer = test_renderer(&font, 48_000, events);
+            renderer.render(&mut [0.0; 9600], timestamp(0, 0));
+            renderer.player_params.toggle_track_mute(0);
+            renderer.render(&mut [0.0; 9600], timestamp(100, 100));
+            renderer.player_params.toggle_track_mute(0);
+            let mut samples = vec![0.0; 9600];
+            renderer.render(&mut samples, timestamp(200, 200));
+            samples
+        };
+        let reference = render(false);
+        assert!(reference.iter().any(|&s| s != 0.0));
+        assert!(render(true) == reference);
     }
 
     #[test]
@@ -1026,8 +1078,50 @@ mod tests {
     }
 
     #[test]
+    fn count_in_uses_the_meter_of_the_current_repeat_pass() {
+        use crate::parser::song_parser::MeasureHeader;
+        let mut first = MeasureHeader {
+            repeat_open: true,
+            ..Default::default()
+        };
+        first.time_signature.numerator = 3;
+        let second = MeasureHeader {
+            start: first.start + first.length(),
+            repeat_close: 1,
+            ..Default::default()
+        };
+        let song = Rc::new(Song {
+            measure_headers: vec![first, second],
+            ..Default::default()
+        });
+        let timeline = Rc::new(PlaybackTimeline::new(&song.measure_headers));
+        let repeat = playback_tick(song.measure_headers[0].start, timeline.order[2].1);
+        let tick = Arc::new(AtomicU32::new(repeat - 1));
+        let player = AudioPlayer::new(
+            song,
+            120,
+            100,
+            None,
+            tick.clone(),
+            Arc::new(Notify::new()),
+            timeline,
+        )
+        .unwrap();
+        player.request_count_in();
+        assert_eq!(
+            player.player_params.take_count_in_request(),
+            Some((4 * 960, 960))
+        );
+        tick.store(repeat, Ordering::Relaxed);
+        player.request_count_in();
+        assert_eq!(
+            player.player_params.take_count_in_request(),
+            Some((3 * 960, 960))
+        );
+    }
+
+    #[test]
     fn stopping_returns_to_the_first_measure_at_the_song_tempo() {
-        use crate::audio::playback_order::compute_playback_order;
         use crate::parser::song_parser_tests::parse_gp_file;
         use std::rc::Rc;
         use tokio::sync::Notify;
@@ -1036,11 +1130,11 @@ mod tests {
         let tempo = song.tempo.value;
         let first_measure = song.measure_headers[0].start;
         let song = Rc::new(song);
-        let order = compute_playback_order(&song.measure_headers);
+        let timeline = Rc::new(PlaybackTimeline::new(&song.measure_headers));
         let current_tick = Arc::new(AtomicU32::new(FIRST_TICK));
         let notify = Arc::new(Notify::new());
         let mut player =
-            AudioPlayer::new(song, tempo, 100, None, current_tick, notify, &order).unwrap();
+            AudioPlayer::new(song, tempo, 100, None, current_tick, notify, timeline).unwrap();
 
         // a fresh player plays the first measure right away: the sequencer
         // waits one tick before it, to include its events
@@ -1057,7 +1151,6 @@ mod tests {
 
     #[test]
     fn seeking_updates_the_cursor_tick() {
-        use crate::audio::playback_order::compute_playback_order;
         use crate::parser::song_parser_tests::parse_gp_file;
         use std::rc::Rc;
         use tokio::sync::Notify;
@@ -1065,25 +1158,33 @@ mod tests {
         let song = parse_gp_file("test-files/Demo v5.gp5").unwrap();
         let tempo = song.tempo.value;
         let song = Rc::new(song);
-        let order = compute_playback_order(&song.measure_headers);
+        let timeline = Rc::new(PlaybackTimeline::new(&song.measure_headers));
         let current_tick = Arc::new(AtomicU32::new(FIRST_TICK));
         let notify = Arc::new(Notify::new());
-        let player =
-            AudioPlayer::new(song, tempo, 100, None, current_tick.clone(), notify, &order).unwrap();
+        let player = AudioPlayer::new(
+            song,
+            tempo,
+            100,
+            None,
+            current_tick.clone(),
+            notify,
+            timeline,
+        )
+        .unwrap();
 
         // the count-in resolves the measure signature through the cursor
         // tick: seeking must move it
         player.focus_measure_at(10, 0);
         assert_eq!(
             current_tick.load(Ordering::Relaxed),
-            player.measure_playback_ticks[10]
+            player.timeline.seek_tick(10)
         );
 
         // beat-level seek lands inside the same measure
         player.focus_measure_at(10, 480);
         assert_eq!(
             current_tick.load(Ordering::Relaxed),
-            player.measure_playback_ticks[10] + 480
+            player.timeline.seek_tick(10) + 480
         );
     }
 }

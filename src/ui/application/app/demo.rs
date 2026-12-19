@@ -80,20 +80,7 @@ struct Film {
 
 impl Film {
     fn new(gif: &str) -> Self {
-        // the icons of the toolbar
-        graphics::text::font_system()
-            .write()
-            .expect("font system")
-            .load_font(Cow::Borrowed(ICONS_FONT));
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("tokio runtime")
-            .block_on(Renderer::new(
-                Font::MONOSPACE,
-                16.0.into(),
-                Some("tiny-skia"),
-            ))
-            .expect("tiny-skia headless renderer");
+        let renderer = headless_renderer();
         // few colors and only what changed in a frame: the picture is flat
         // and mostly still, which keeps the file small
         let filter = "split[a][b];[a]palettegen=max_colors=48:stats_mode=diff[p];\
@@ -348,4 +335,63 @@ fn record_the_demo() {
         player.stop();
     }
     film.finish();
+}
+
+fn headless_renderer() -> Renderer {
+    // the icons of the toolbar
+    graphics::text::font_system()
+        .write()
+        .expect("font system")
+        .load_font(Cow::Borrowed(ICONS_FONT));
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("tokio runtime")
+        .block_on(Renderer::new(
+            Font::MONOSPACE,
+            16.0.into(),
+            Some("tiny-skia"),
+        ))
+        .expect("tiny-skia headless renderer")
+}
+
+#[test]
+fn the_volume_and_both_toggles_remain_clickable_at_high_zoom() {
+    let mut renderer = headless_renderer();
+    let mut app = super::tests::app_with_demo_song();
+    for scale in [200, 300] {
+        let _ = app.set_ui_scale(UiScale::new(scale));
+        let size = app.window_size;
+        let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+        // Click across the second row, including the volume
+        // slider and the two buttons at the right edge.
+        let mut click = |x| {
+            let at = Point::new(x, 64.0);
+            let mut messages = Vec::new();
+            let events = [
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ];
+            let _ = ui.update(
+                &events,
+                Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages
+        };
+        assert!(matches!(
+            click(size.width - 170.0).first(),
+            Some(Message::MasterVolumeChanged(_))
+        ));
+        assert!(matches!(
+            click(size.width - 95.0).first(),
+            Some(Message::ToggleMetronome)
+        ));
+        assert!(matches!(
+            click(size.width - 37.0).first(),
+            Some(Message::ToggleCountIn)
+        ));
+    }
 }

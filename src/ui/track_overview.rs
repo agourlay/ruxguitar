@@ -37,8 +37,8 @@ const HEADER: f32 = 14.0;
 const LABEL_WIDTH: f32 = 210.0;
 const LABEL_SIZE: f32 = 11.0;
 const TOGGLE_WIDTH: f32 = 18.0;
-/// Rows always shown before the overview scrolls vertically.
-const MIN_VISIBLE_ROWS: usize = 6;
+/// Keep a track accessible even in a very short, zoomed window.
+const MIN_VISIBLE_ROWS: usize = 1;
 /// The share of the window's height the overview may grow to.
 const WINDOW_SHARE: f32 = 0.3;
 const TOOLTIP_SIZE: f32 = 11.0;
@@ -809,7 +809,8 @@ mod tests {
 
     #[test]
     fn a_taller_window_shows_more_rows() {
-        assert_eq!(rows_for_window(400.0), MIN_VISIBLE_ROWS);
+        assert_eq!(rows_for_window(400.0), 6);
+        assert_eq!(rows_for_window(256.0), 3);
         assert_eq!(rows_for_window(768.0), 13);
         assert!(rows_for_window(1440.0) > rows_for_window(768.0));
         let song = Song {
