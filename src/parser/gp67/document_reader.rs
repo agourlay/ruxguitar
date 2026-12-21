@@ -441,6 +441,11 @@ fn read_beats(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
                 }
             }
         }
+        // an arpeggio, its own element, rolls the chord like a brush in its
+        // direction, as alphaTab plays it; a brush takes precedence
+        if beat.brush.is_none() {
+            beat.brush = child_text(node, "Arpeggio").and_then(|d| GpxDirection::parse(&d));
+        }
 
         gpx.beats.push(beat);
     }
@@ -744,6 +749,22 @@ mod tests {
         assert!(curve.enabled);
         assert_eq!(curve.middle_value, Some(-100));
         assert_eq!(curve.destination_offset, Some(100));
+    }
+
+    #[test]
+    fn an_arpeggio_rolls_like_a_brush() {
+        let brush = |inner: &str| {
+            let xml = format!(r#"<GPIF><Beats><Beat id="0">{inner}</Beat></Beats></GPIF>"#);
+            read_document(&xml, GpifVersion::Gp7).unwrap().beats[0].brush
+        };
+        assert_eq!(brush("<Arpeggio>Up</Arpeggio>"), Some(GpxDirection::Up));
+        assert_eq!(brush("<Arpeggio>Down</Arpeggio>"), Some(GpxDirection::Down));
+        assert_eq!(brush(""), None);
+        // the brush property wins over the arpeggio
+        let both = r#"<Arpeggio>Up</Arpeggio><Properties>
+            <Property name="Brush"><Direction>Down</Direction></Property>
+        </Properties>"#;
+        assert_eq!(brush(both), Some(GpxDirection::Down));
     }
 
     // Only fixtures committed to the repo (test-files/ is otherwise gitignored).
