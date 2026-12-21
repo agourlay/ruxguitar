@@ -124,7 +124,8 @@ fn test_midi_events_for_demo_song() {
     let builder = MidiBuilder::new();
     let events = builder.build_for_song(&song);
 
-    assert_eq!(events.len(), 5740);
+    // the D.S. al Coda plays measures 18 to 25 twice
+    assert_eq!(events.len(), 6670);
     assert_eq!(events[0].tick, 1);
 
     // assert number of tracks

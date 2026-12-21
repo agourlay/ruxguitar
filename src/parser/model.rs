@@ -256,6 +256,11 @@ pub struct MeasureHeader {
     pub repeat_close: i8,
     pub triplet_feel: TripletFeel,
     pub key_signature: KeySignature,
+    /// Navigation signs a jump can land on or stop at: segno, coda, fine.
+    pub targets: Vec<DirectionTarget>,
+    /// Jumps taken once the measure and its repeats are played: D.C., D.S.,
+    /// To Coda.
+    pub jumps: Vec<DirectionJump>,
 }
 
 impl Default for MeasureHeader {
@@ -271,7 +276,124 @@ impl Default for MeasureHeader {
             repeat_close: 0,
             triplet_feel: TripletFeel::None,
             key_signature: KeySignature::new(0, false),
+            targets: Vec::new(),
+            jumps: Vec::new(),
         }
+    }
+}
+
+/// A navigation sign of the score that a jump lands on, or that ends the
+/// way back after one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectionTarget {
+    Segno,
+    SegnoSegno,
+    Coda,
+    DoubleCoda,
+    Fine,
+}
+
+impl DirectionTarget {
+    /// From its GPIF name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Segno" => Self::Segno,
+            "SegnoSegno" => Self::SegnoSegno,
+            "Coda" => Self::Coda,
+            "DoubleCoda" => Self::DoubleCoda,
+            "Fine" => Self::Fine,
+            _ => return None,
+        })
+    }
+}
+
+/// A jump through the score, named as Guitar Pro names it.
+///
+/// D.C. (da capo) goes back to the start and D.S. (dal segno) to the segno;
+/// "al Coda" then plays until the To Coda sign and skips to the coda, and
+/// "al Fine" stops at the fine. To Coda is only followed on such a way back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub enum DirectionJump {
+    DaCapo,
+    DaCapoAlCoda,
+    DaCapoAlDoubleCoda,
+    DaCapoAlFine,
+    DaSegno,
+    DaSegnoAlCoda,
+    DaSegnoAlDoubleCoda,
+    DaSegnoAlFine,
+    DaSegnoSegno,
+    DaSegnoSegnoAlCoda,
+    DaSegnoSegnoAlDoubleCoda,
+    DaSegnoSegnoAlFine,
+    /// To Coda.
+    DaCoda,
+    /// To Double Coda.
+    DaDoubleCoda,
+}
+
+impl DirectionJump {
+    /// From its GPIF name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "DaCapo" => Self::DaCapo,
+            "DaCapoAlCoda" => Self::DaCapoAlCoda,
+            "DaCapoAlDoubleCoda" => Self::DaCapoAlDoubleCoda,
+            "DaCapoAlFine" => Self::DaCapoAlFine,
+            "DaSegno" => Self::DaSegno,
+            "DaSegnoAlCoda" => Self::DaSegnoAlCoda,
+            "DaSegnoAlDoubleCoda" => Self::DaSegnoAlDoubleCoda,
+            "DaSegnoAlFine" => Self::DaSegnoAlFine,
+            "DaSegnoSegno" => Self::DaSegnoSegno,
+            "DaSegnoSegnoAlCoda" => Self::DaSegnoSegnoAlCoda,
+            "DaSegnoSegnoAlDoubleCoda" => Self::DaSegnoSegnoAlDoubleCoda,
+            "DaSegnoSegnoAlFine" => Self::DaSegnoSegnoAlFine,
+            "DaCoda" => Self::DaCoda,
+            "DaDoubleCoda" => Self::DaDoubleCoda,
+            _ => return None,
+        })
+    }
+
+    /// The sign the jump lands on; `None` for the start of the song.
+    pub const fn destination(self) -> Option<DirectionTarget> {
+        match self {
+            Self::DaCapo | Self::DaCapoAlCoda | Self::DaCapoAlDoubleCoda | Self::DaCapoAlFine => {
+                None
+            }
+            Self::DaSegno
+            | Self::DaSegnoAlCoda
+            | Self::DaSegnoAlDoubleCoda
+            | Self::DaSegnoAlFine => Some(DirectionTarget::Segno),
+            Self::DaSegnoSegno
+            | Self::DaSegnoSegnoAlCoda
+            | Self::DaSegnoSegnoAlDoubleCoda
+            | Self::DaSegnoSegnoAlFine => Some(DirectionTarget::SegnoSegno),
+            Self::DaCoda => Some(DirectionTarget::Coda),
+            Self::DaDoubleCoda => Some(DirectionTarget::DoubleCoda),
+        }
+    }
+
+    /// What ends the way back after the jump: the coda its To Coda sign
+    /// skips to, or the fine; `None` plays on to the end.
+    pub const fn until(self) -> Option<DirectionTarget> {
+        match self {
+            Self::DaCapoAlCoda | Self::DaSegnoAlCoda | Self::DaSegnoSegnoAlCoda => {
+                Some(DirectionTarget::Coda)
+            }
+            Self::DaCapoAlDoubleCoda
+            | Self::DaSegnoAlDoubleCoda
+            | Self::DaSegnoSegnoAlDoubleCoda => Some(DirectionTarget::DoubleCoda),
+            Self::DaCapoAlFine | Self::DaSegnoAlFine | Self::DaSegnoSegnoAlFine => {
+                Some(DirectionTarget::Fine)
+            }
+            _ => None,
+        }
+    }
+
+    /// To Coda and To Double Coda, followed only on the way back.
+    pub const fn is_to_coda(self) -> bool {
+        matches!(self, Self::DaCoda | Self::DaDoubleCoda)
     }
 }
 

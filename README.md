@@ -13,7 +13,7 @@ The design of the application is described in details in the blog article "[Play
 
 - Guitar Pro file support: GP1 and GP2 (`.gtp`), GP3, GP4, GP5, GP6 (`.gpx`) and GP7 (`.gp`)
 - MIDI playback with embedded soundfont (or custom soundfont)
-- Repeat sections with alternative endings
+- Repeat sections with alternative endings, and the D.C., D.S., Coda and Fine signs
 - Tempo control (25% to 200%)
 - Track overview: every track's measures at a glance, click one to jump there
 - Solo and mute per track, from the track overview

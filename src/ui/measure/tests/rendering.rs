@@ -1,5 +1,7 @@
 use super::{one_measure_song, rest_at, run_of, two_voice_song};
-use crate::parser::model::{BendEffect, BendPoint, Chord, QUARTER_TIME, Song};
+use crate::parser::model::{
+    BendEffect, BendPoint, Chord, DirectionJump, DirectionTarget, QUARTER_TIME, Song,
+};
 use crate::ui::measure::CanvasMeasure;
 use crate::ui::measure::chord::CHORD_STRING_SPACING;
 use crate::ui::measure::layout::{MEASURE_NOTES_PADDING, Staff};
@@ -55,6 +57,15 @@ impl RenderedMeasure {
             width: size.width as usize,
             staff,
         }
+    }
+
+    // Look for paint in a region, the accent included: its green is low, while
+    // the background and the faint string lines are light.
+    fn has_paint(&self, x: Range<usize>, mut y: Range<usize>) -> bool {
+        y.any(|row| {
+            x.clone()
+                .any(|col| self.pixels[4 * (row * self.width + col) + 1] < 128)
+        })
     }
 
     // Look for dark ink in a region, allowing for antialiasing and faint grid lines.
@@ -147,4 +158,28 @@ fn chord_diagram_places_the_high_string_on_the_right_and_offsets_the_first_fret(
     assert!(!score.has_ink(left - 1..left + 1, first));
     assert!(score.has_ink(left - 1..left + 1, third.clone()));
     assert!(!score.has_ink(right - 1..right + 1, third));
+}
+
+#[test]
+fn a_sign_is_drawn_at_the_start_of_its_measure_and_a_jump_at_the_end() {
+    let rendered = |target: Option<DirectionTarget>, jump: Option<DirectionJump>| {
+        let mut song = one_measure_song(run_of(&[4, 4, 4, 4]));
+        let header = &mut Rc::get_mut(&mut song).unwrap().measure_headers[0];
+        header.targets.extend(target);
+        header.jumps.extend(jump);
+        RenderedMeasure::new(song)
+    };
+    let ends = |score: &RenderedMeasure| {
+        let top = score.staff.rows.direction_y() as usize;
+        let row = top..top + score.staff.rows.direction as usize;
+        let third = score.width / 3;
+        (
+            score.has_paint(0..third, row.clone()),
+            score.has_paint(score.width - third..score.width, row),
+        )
+    };
+    let segno = rendered(Some(DirectionTarget::Segno), None);
+    assert_eq!(ends(&segno), (true, false));
+    let jump = rendered(None, Some(DirectionJump::DaSegnoAlCoda));
+    assert_eq!(ends(&jump), (false, true));
 }

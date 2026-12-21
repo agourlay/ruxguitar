@@ -9,16 +9,17 @@ use super::columns::{column_annotations, column_at_tick, measure_columns, separa
 use super::geometry::column_edges;
 use super::layout::{
     BEAT_LENGTH, DURATION_WIDTHS, LABEL_CHAR_WIDTH, LABEL_GAP, LABEL_MAX_EXTRA,
-    MEASURE_NOTES_PADDING, MIN_BEAT_WIDTH, ROW_CHORD, ROW_EFFECT_LINE, ROW_LYRIC, ROW_MARKER,
-    RowSpacing, SECOND_RHYTHM_BAND, beat_natural_width, label_extra_width, lead_in_width,
-    lyric_extra_width, spacing_for_quarter,
+    MEASURE_NOTES_PADDING, MIN_BEAT_WIDTH, ROW_CHORD, ROW_DIRECTION, ROW_EFFECT_LINE, ROW_LYRIC,
+    ROW_MARKER, RowSpacing, SECOND_RHYTHM_BAND, beat_natural_width, label_extra_width,
+    lead_in_width, lyric_extra_width, spacing_for_quarter,
 };
 use super::rhythm::{
     MAX_BEAMS, beam_leans_right, beam_runs, division_length, is_rest, stem_beams, tuplet_runs,
 };
 use super::staff::{BarEnd, BarStart, CANVAS_MARGIN, focus_box_top};
 use crate::parser::model::{
-    Beat, Chord, Duration, KeySignature, MeasureHeader, Note, NoteEffect, QUARTER_TIME, SlideType,
+    Beat, Chord, DirectionJump, Duration, KeySignature, MeasureHeader, Note, NoteEffect,
+    QUARTER_TIME, SlideType,
 };
 use crate::parser::model::{
     BeatEffects, BendEffect, BendPoint, GraceEffect, Measure, NoteType, QUARTER, Song, Track,
@@ -687,6 +688,45 @@ fn each_annotation_claims_its_row() {
         rows.first_string_y(),
         plain.first_string_y() + ROW_MARKER + ROW_CHORD
     );
+}
+
+#[test]
+fn a_navigation_sign_claims_its_row() {
+    let mut song = one_measure_song(four_quarters());
+    Rc::get_mut(&mut song).unwrap().measure_headers[0]
+        .jumps
+        .push(DirectionJump::DaSegno);
+    let header = &song.measure_headers[0];
+    let measure = &song.tracks[0].measures[0];
+    let rows = RowSpacing::for_measure(
+        measure,
+        &measure_columns(measure),
+        header,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(rows.direction, ROW_DIRECTION);
+    assert_eq!(
+        rows.first_string_y(),
+        RowSpacing::default().first_string_y() + ROW_DIRECTION
+    );
+}
+
+#[test]
+fn a_narrow_measure_widens_for_its_signs() {
+    let width = |jump: Option<DirectionJump>| {
+        let mut song = one_measure_song(run_of(&[1]));
+        Rc::get_mut(&mut song).unwrap().measure_headers[0]
+            .jumps
+            .extend(jump);
+        CanvasMeasure::new(0, 0, song, false, false, vec![]).total_measure_len
+    };
+    let plain = width(None);
+    let signed = width(Some(DirectionJump::DaSegnoSegnoAlDoubleCoda));
+    assert!(signed > plain, "{signed} > {plain}");
+    // a short jump fits the measure as it is
+    assert_eq!(width(Some(DirectionJump::DaCapo)), plain);
 }
 
 #[test]

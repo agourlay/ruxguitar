@@ -2,6 +2,7 @@
 
 use super::beat::{draw_annotations, draw_beat};
 use super::columns::{column_annotations, column_at_tick, separated_drum_rows};
+use super::directions::draw_directions;
 use super::geometry::{BeatSlot, MeasureGeometry};
 use super::layout::{MEASURE_NOTES_PADDING, RowSpacing, SECOND_RHYTHM_BAND, Staff, measure_height};
 use super::rhythm::{draw_rhythm, draw_tuplet_bracket, tuplet_runs};
@@ -247,6 +248,7 @@ impl CanvasMeasure {
             );
         }
         self.draw_labels(frame, colors, staff, header);
+        draw_directions(frame, colors, staff, header, width);
         // alternative ending bracket (e.g., "1.", "2.", "1.2.")
         if header.repeat_alternative > 0 {
             draw_alternative_ending(

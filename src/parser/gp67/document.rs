@@ -63,6 +63,10 @@ pub struct GpxMasterBar {
     pub triplet_feel: Option<String>,
     pub alternate_endings: Option<Vec<i32>>,
     pub marker_text: Option<String>,
+    /// `Directions/Target` names: Segno, Coda, Fine...
+    pub direction_targets: Vec<String>,
+    /// `Directions/Jump` names: DaCapo, DaSegnoAlCoda, DaCoda...
+    pub direction_jumps: Vec<String>,
 }
 
 #[derive(Debug, Default)]

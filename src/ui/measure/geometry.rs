@@ -1,5 +1,6 @@
 //! Horizontal layout shared by the canvas and pointer hit testing.
 use super::columns::{Column, column_at_tick, measure_columns};
+use super::directions::directions_width;
 use super::layout::{
     BEAT_LENGTH, HALF_BEAT_LENGTH, MEASURE_NOTES_PADDING, MIN_BEAT_WIDTH, MIN_MEASURE_WIDTH,
     column_natural_width, lead_in_width, spacing_for_quarter,
@@ -44,6 +45,8 @@ pub(super) struct MeasureGeometry {
     natural_width: f32,
     start: f32,
     overhead: f32,
+    /// The width the labels above the staff need, whatever the notes.
+    label_width: f32,
     last_visible: usize,
 }
 
@@ -132,12 +135,13 @@ impl MeasureGeometry {
             natural_width,
             start,
             overhead,
+            label_width: directions_width(header),
             last_visible,
         }
     }
 
     pub(super) fn width(&self) -> f32 {
-        self.overhead + self.natural_width.max(MIN_MEASURE_WIDTH)
+        (self.overhead + self.natural_width.max(MIN_MEASURE_WIDTH)).max(self.label_width)
     }
 
     pub(super) fn scaled(&self, width: f32) -> ScaledColumns {

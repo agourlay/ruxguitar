@@ -1,14 +1,74 @@
 use super::fields::{parse_color, parse_duration, parse_measure_headers};
 use crate::parser::gp345::effect_parser::{parse_beat_effects, parse_chord, parse_note_effects};
 use crate::parser::gp345::primitive_parser::{
-    parse_byte_size_string, parse_i8, parse_int, parse_int_byte_sized_string, parse_u8, skip,
+    parse_byte_size_string, parse_i8, parse_int, parse_int_byte_sized_string, parse_short,
+    parse_u8, skip,
 };
 use crate::parser::model::{
-    Beat, GpVersion, MAX_VOICES, Measure, Note, NoteEffect, NoteType, QUARTER_TIME, Song, Track,
-    Voice, convert_velocity,
+    Beat, DirectionJump, DirectionTarget, GpVersion, MAX_VOICES, Measure, MeasureHeader, Note,
+    NoteEffect, NoteType, QUARTER_TIME, Song, Track, Voice, convert_velocity,
 };
 use nom::multi::count;
 use nom::{IResult, Parser};
+
+/// A navigation sign: a place to land on, or a jump.
+#[derive(Clone, Copy)]
+enum Direction {
+    Target(DirectionTarget),
+    Jump(DirectionJump),
+}
+
+/// The navigation signs of a GP5 file, in the order it stores the measure
+/// of each (as alphaTab reads them).
+const GP5_DIRECTIONS: [Direction; 19] = {
+    use Direction::{Jump, Target};
+    use DirectionJump::{
+        DaCapo, DaCapoAlCoda, DaCapoAlDoubleCoda, DaCapoAlFine, DaCoda, DaDoubleCoda, DaSegno,
+        DaSegnoAlCoda, DaSegnoAlDoubleCoda, DaSegnoAlFine, DaSegnoSegno, DaSegnoSegnoAlCoda,
+        DaSegnoSegnoAlDoubleCoda, DaSegnoSegnoAlFine,
+    };
+    use DirectionTarget::{Coda, DoubleCoda, Fine, Segno, SegnoSegno};
+    [
+        Target(Coda),
+        Target(DoubleCoda),
+        Target(Segno),
+        Target(SegnoSegno),
+        Target(Fine),
+        Jump(DaCapo),
+        Jump(DaCapoAlCoda),
+        Jump(DaCapoAlDoubleCoda),
+        Jump(DaCapoAlFine),
+        Jump(DaSegno),
+        Jump(DaSegnoAlCoda),
+        Jump(DaSegnoAlDoubleCoda),
+        Jump(DaSegnoAlFine),
+        Jump(DaSegnoSegno),
+        Jump(DaSegnoSegnoAlCoda),
+        Jump(DaSegnoSegnoAlDoubleCoda),
+        Jump(DaSegnoSegnoAlFine),
+        Jump(DaCoda),
+        Jump(DaDoubleCoda),
+    ]
+};
+
+/// Put each sign on its measure: `measures` holds, per sign of
+/// [`GP5_DIRECTIONS`], its measure numbered from 1, or -1 when the score
+/// has none. A measure past the end is ignored.
+fn place_directions(headers: &mut [MeasureHeader], measures: &[i16]) {
+    for (direction, &measure) in GP5_DIRECTIONS.iter().zip(measures) {
+        let Some(header) = usize::try_from(measure)
+            .ok()
+            .and_then(|measure| measure.checked_sub(1))
+            .and_then(|index| headers.get_mut(index))
+        else {
+            continue;
+        };
+        match *direction {
+            Direction::Target(target) => header.targets.push(target),
+            Direction::Jump(jump) => header.jumps.push(jump),
+        }
+    }
+}
 
 pub struct MusicParser {
     song: Song,
@@ -26,9 +86,12 @@ impl MusicParser {
         let mut i = i;
         let song_version = self.song.version;
 
+        let mut directions = Vec::new();
         if song_version >= GpVersion::GP5 {
-            // skip directions & master reverb
-            i = skip(i, 42);
+            let (rest, measures) = count(parse_short, GP5_DIRECTIONS.len()).parse(i)?;
+            directions = measures;
+            // master reverb
+            i = skip(rest, 4);
         }
 
         let (i, (measure_count, track_count)) = (
@@ -55,6 +118,7 @@ impl MusicParser {
         let (i, measure_headers) =
             parse_measure_headers(measure_count, song_tempo, song_version, song_key)(i)?;
         self.song.measure_headers = measure_headers;
+        place_directions(&mut self.song.measure_headers, &directions);
 
         let (i, tracks) = self.parse_tracks(track_count as usize)(i)?;
         self.song.tracks = tracks;
@@ -614,7 +678,29 @@ impl MusicParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::model::MeasureHeader;
+
+    #[test]
+    fn gp5_signs_land_on_their_measures() {
+        // as Blackwater Park stores them: segno on 60, To Coda on 75,
+        // D.S. al Coda on 80 and the coda on 81, scaled down to 4 measures
+        let mut measures = [-1_i16; 19];
+        measures[2] = 1; // segno
+        measures[17] = 2; // To Coda
+        measures[10] = 3; // D.S. al Coda
+        measures[0] = 4; // coda
+        measures[4] = 99; // a fine past the end is ignored
+        let mut headers: Vec<MeasureHeader> = (0..4).map(|_| MeasureHeader::default()).collect();
+        place_directions(&mut headers, &measures);
+        assert_eq!(headers[0].targets, [DirectionTarget::Segno]);
+        assert_eq!(headers[1].jumps, [DirectionJump::DaCoda]);
+        assert_eq!(headers[2].jumps, [DirectionJump::DaSegnoAlCoda]);
+        assert_eq!(headers[3].targets, [DirectionTarget::Coda]);
+        let signs: usize = headers
+            .iter()
+            .map(|h| h.targets.len() + h.jumps.len())
+            .sum();
+        assert_eq!(signs, 4);
+    }
 
     fn parser(version: GpVersion) -> MusicParser {
         MusicParser::new(Song {

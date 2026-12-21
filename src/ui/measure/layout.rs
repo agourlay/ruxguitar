@@ -16,6 +16,9 @@ use crate::parser::model::{
 // TGTrackSpacing). Tremolo picking slashes are drawn below the last string.
 const ROW_ALT_ENDING: f32 = 13.0;
 pub(super) const ROW_MARKER: f32 = 15.0;
+// Navigation signs (segno, coda) and jumps (D.S. al Coda), a little taller
+// for the sign glyphs.
+pub(super) const ROW_DIRECTION: f32 = 17.0;
 const ROW_SIGNATURE: f32 = 11.0;
 pub(super) const ROW_CHORD: f32 = 11.0;
 const ROW_TUPLET: f32 = 12.0;
@@ -54,6 +57,7 @@ pub(super) const SECOND_RHYTHM_BAND: f32 = 30.0;
 pub struct RowSpacing {
     pub(super) alt_ending: f32,
     pub(super) marker: f32,
+    pub(super) direction: f32,
     pub(super) signature: f32,
     pub(super) chord: f32,
     pub(super) tuplet: f32,
@@ -72,6 +76,7 @@ impl Default for RowSpacing {
         Self {
             alt_ending: 0.0,
             marker: 0.0,
+            direction: 0.0,
             signature: 0.0,
             chord: 0.0,
             tuplet: 0.0,
@@ -108,6 +113,9 @@ impl RowSpacing {
         }
         if has_tempo_label || header.marker.is_some() {
             spacing.marker = ROW_MARKER;
+        }
+        if !header.targets.is_empty() || !header.jumps.is_empty() {
+            spacing.direction = ROW_DIRECTION;
         }
         if has_signature_label {
             spacing.signature = ROW_SIGNATURE;
@@ -202,6 +210,7 @@ impl RowSpacing {
     pub const fn merge(&mut self, other: Self) {
         self.alt_ending = self.alt_ending.max(other.alt_ending);
         self.marker = self.marker.max(other.marker);
+        self.direction = self.direction.max(other.direction);
         self.signature = self.signature.max(other.signature);
         self.chord = self.chord.max(other.chord);
         self.tuplet = self.tuplet.max(other.tuplet);
@@ -218,8 +227,12 @@ impl RowSpacing {
         self.alt_ending
     }
 
-    pub(super) const fn signature_y(self) -> f32 {
+    pub(super) const fn direction_y(self) -> f32 {
         self.marker_y() + self.marker
+    }
+
+    pub(super) const fn signature_y(self) -> f32 {
+        self.direction_y() + self.direction
     }
 
     pub(super) const fn chord_y(self) -> f32 {

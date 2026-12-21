@@ -3,6 +3,7 @@ mod beat;
 mod canvas_measure;
 mod chord;
 mod columns;
+mod directions;
 mod effects;
 mod geometry;
 mod layout;

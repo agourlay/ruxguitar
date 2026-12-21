@@ -1,4 +1,4 @@
-use crate::parser::model::{MeasureHeader, QUARTER_TIME};
+use crate::parser::model::{DirectionJump, DirectionTarget, MeasureHeader, QUARTER_TIME};
 
 /// One constant-tempo segment in expanded playback order.
 struct TempoPoint {
@@ -183,6 +183,17 @@ impl PlaybackTimeline {
 /// - a repeat_close on a skipped measure only clears the latch, it never jumps
 /// - a repeat_close inside an alternative ending always jumps back; the section
 ///   ends by falling through an ending without a repeat_close
+///
+/// Navigation signs, which TuxGuitar ignores, are followed like alphaTab's
+/// `MidiPlaybackController` does:
+/// - a D.C. or D.S. jumps back once its measure and its repeats are played,
+///   to the start or to the nearest segno; each jump is taken once
+/// - on the way back the repeats play once, through the last ending, and
+///   other D.C. or D.S. are ignored; without "al Coda" or "al Fine" the way
+///   back lasts to the end of the song
+/// - "al Coda" skips from the To Coda sign to the coda, where repeats count
+///   again; "al Fine" stops at the fine
+/// - a jump to a sign the score lacks is ignored
 pub fn compute_playback_order(headers: &[MeasureHeader]) -> Vec<(usize, i64)> {
     let mut order: Vec<(usize, i64)> = Vec::new();
     // i64: keeps the accumulator itself from overflowing on absurd repeat
@@ -196,6 +207,12 @@ pub fn compute_playback_order(headers: &[MeasureHeader]) -> Vec<(usize, i64)> {
     let mut repeat_number: i8 = 0; // 0-based repetition counter
     let mut repeat_alternative: u8 = 0; // latched alternative ending bitmask
 
+    // the D.C. or D.S. being followed, until its coda or fine
+    let mut way_back: Option<DirectionJump> = None;
+    // on the way back, the ending of the current group that plays: its last
+    let mut last_ending: u8 = 0;
+    let mut jumped = vec![false; headers.len()];
+
     while index < headers.len() {
         let header = &headers[index];
         let mut should_play = true;
@@ -204,7 +221,7 @@ pub fn compute_playback_order(headers: &[MeasureHeader]) -> Vec<(usize, i64)> {
             repeat_start_index = index;
             repeat_open = true;
             // reset counters only on the first pass over this measure
-            if index as i64 > last_played {
+            if index as i64 > last_played || way_back.is_some() {
                 repeat_number = 0;
                 repeat_alternative = 0;
             }
@@ -212,12 +229,21 @@ pub fn compute_playback_order(headers: &[MeasureHeader]) -> Vec<(usize, i64)> {
             // latch the alternative ending bitmask from the first marked measure
             if repeat_alternative == 0 {
                 repeat_alternative = header.repeat_alternative;
+                if way_back.is_some() && repeat_alternative > 0 {
+                    last_ending = last_ending_of_group(headers, index);
+                }
             }
             // inside an alternative ending, the measure only plays if the
-            // latched mask matches the current repetition
-            if repeat_open
+            // latched mask matches the current repetition, or the last ending
+            // on the way back
+            let pass = if way_back.is_some() {
+                last_ending
+            } else {
+                repetition_bit(repeat_number)
+            };
+            if (repeat_open || way_back.is_some())
                 && repeat_alternative > 0
-                && repeat_alternative & repetition_bit(repeat_number) == 0
+                && repeat_alternative & pass == 0
             {
                 should_play = false;
                 // the close of a skipped ending terminates the latch but never jumps
@@ -233,7 +259,12 @@ pub fn compute_playback_order(headers: &[MeasureHeader]) -> Vec<(usize, i64)> {
             order.push((index, tick_offset));
             running_tick += i64::from(header.length());
 
-            if repeat_open && header.repeat_close > 0 {
+            if way_back.is_some() {
+                // the way back plays each repeat once
+                if header.repeat_close > 0 {
+                    repeat_alternative = 0;
+                }
+            } else if repeat_open && header.repeat_close > 0 {
                 if repeat_number < header.repeat_close || repeat_alternative > 0 {
                     repeat_number += 1;
                     repeat_alternative = 0;
@@ -245,11 +276,111 @@ pub fn compute_playback_order(headers: &[MeasureHeader]) -> Vec<(usize, i64)> {
                 repeat_number = 0;
                 repeat_alternative = 0;
             }
+
+            if way_back.and_then(DirectionJump::until) == Some(DirectionTarget::Fine)
+                && header.targets.contains(&DirectionTarget::Fine)
+            {
+                break;
+            }
+            if !jumped[index]
+                && let Some((jump, destination)) = jump_from(headers, index, way_back)
+            {
+                jumped[index] = true;
+                repeat_number = 0;
+                repeat_alternative = 0;
+                if jump.is_to_coda() {
+                    // the coda plays on as written, opening a repeat section
+                    way_back = None;
+                    repeat_open = true;
+                    repeat_start_index = destination;
+                } else {
+                    way_back = Some(jump);
+                    repeat_open = false;
+                }
+                index = destination;
+                continue;
+            }
         }
         index += 1;
     }
 
     order
+}
+
+/// The jump of measure `index` to follow, with the measure it lands on: a
+/// D.C. or D.S. on the way forward, the To Coda of the "al Coda" being
+/// followed back. A jump to a sign the score lacks is ignored.
+fn jump_from(
+    headers: &[MeasureHeader],
+    index: usize,
+    way_back: Option<DirectionJump>,
+) -> Option<(DirectionJump, usize)> {
+    headers[index].jumps.iter().find_map(|&jump| {
+        let to_coda = jump.is_to_coda();
+        let follow = if to_coda {
+            way_back.is_some_and(|back| back.until() == jump.destination())
+        } else {
+            way_back.is_none()
+        };
+        if !follow {
+            return None;
+        }
+        let destination = match jump.destination() {
+            None => 0,
+            // a segno is looked for backwards first, a coda forwards
+            Some(target) => nearest_sign(headers, index, target, !to_coda)?,
+        };
+        Some((jump, destination))
+    })
+}
+
+/// The measure carrying `target` closest to `index`, searching first in one
+/// direction then in the other, like alphaTab: a score may repeat a sign.
+fn nearest_sign(
+    headers: &[MeasureHeader],
+    index: usize,
+    target: DirectionTarget,
+    backwards_first: bool,
+) -> Option<usize> {
+    let has_target = |i: &usize| headers[*i].targets.contains(&target);
+    let mut backwards = (0..=index).rev();
+    let mut forwards = index..headers.len();
+    if backwards_first {
+        backwards
+            .find(has_target)
+            .or_else(|| forwards.find(has_target))
+    } else {
+        forwards
+            .find(has_target)
+            .or_else(|| backwards.find(has_target))
+    }
+}
+
+/// The bit of the last ending in the group of alternative endings that
+/// starts at `index`, the one played on the way back after a jump. Like the
+/// playback, an ending latches over unmarked measures until its repeat_close.
+fn last_ending_of_group(headers: &[MeasureHeader], index: usize) -> u8 {
+    let mut endings = 0_u8;
+    let mut latch = 0_u8;
+    for header in &headers[index..] {
+        if header.repeat_open {
+            break;
+        }
+        if latch == 0 {
+            latch = header.repeat_alternative;
+            if latch == 0 {
+                break;
+            }
+        }
+        endings |= latch;
+        if header.repeat_close > 0 {
+            latch = 0;
+        }
+    }
+    match endings.checked_ilog2() {
+        Some(bit) => 1 << bit,
+        None => 0,
+    }
 }
 
 /// Translate a tick from the original timeline into the expanded playback timeline.
@@ -749,5 +880,141 @@ mod tests {
         );
         // nothing selected is ever played
         assert_eq!(timeline.loop_range(2, 2), None);
+    }
+
+    use DirectionJump::{DaCapo, DaCapoAlFine, DaCoda, DaSegno, DaSegnoAlCoda};
+    use DirectionTarget::{Coda, Fine, Segno};
+
+    /// One 4/4 measure per entry, with its navigation signs.
+    fn score(signs: &[(&[DirectionTarget], &[DirectionJump])]) -> Vec<MeasureHeader> {
+        signs
+            .iter()
+            .enumerate()
+            .map(|(i, (targets, jumps))| MeasureHeader {
+                start: 960 + 3840 * i as u32,
+                targets: targets.to_vec(),
+                jumps: jumps.to_vec(),
+                ..MeasureHeader::default()
+            })
+            .collect()
+    }
+
+    /// The measures played, checking the playback ticks keep moving forward.
+    fn played(headers: &[MeasureHeader]) -> Vec<usize> {
+        let order = compute_playback_order(headers);
+        let ticks: Vec<u32> = order
+            .iter()
+            .map(|&(i, offset)| playback_tick(headers[i].start, offset))
+            .collect();
+        assert!(ticks.windows(2).all(|w| w[1] == w[0] + 3840), "{ticks:?}");
+        order.iter().map(|(i, _)| *i).collect()
+    }
+
+    #[test]
+    fn da_segno_al_coda_goes_back_then_skips_to_the_coda() {
+        let headers = score(&[
+            (&[], &[]),
+            (&[Segno], &[]),
+            (&[], &[DaCoda]),
+            (&[], &[]),
+            (&[], &[DaSegnoAlCoda]),
+            (&[Coda], &[]),
+            (&[], &[]),
+        ]);
+        assert_eq!(played(&headers), [0, 1, 2, 3, 4, 1, 2, 5, 6]);
+    }
+
+    #[test]
+    fn da_capo_al_fine_stops_at_the_fine() {
+        let headers = score(&[(&[], &[]), (&[Fine], &[]), (&[], &[DaCapoAlFine])]);
+        assert_eq!(played(&headers), [0, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn a_jump_is_taken_once() {
+        let headers = score(&[(&[], &[]), (&[], &[DaCapo])]);
+        assert_eq!(played(&headers), [0, 1, 0, 1]);
+    }
+
+    #[test]
+    fn a_jump_without_its_sign_is_ignored() {
+        let headers = score(&[(&[], &[]), (&[], &[DaSegno])]);
+        assert_eq!(played(&headers), [0, 1]);
+    }
+
+    #[test]
+    fn to_coda_is_only_followed_on_the_way_back_al_coda() {
+        // a plain D.S. plays on to the end, past the To Coda sign
+        let headers = score(&[
+            (&[Segno], &[]),
+            (&[], &[DaCoda]),
+            (&[], &[DaSegno]),
+            (&[Coda], &[]),
+        ]);
+        assert_eq!(played(&headers), [0, 1, 2, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_jump_waits_for_the_repeats_of_its_measure() {
+        let mut headers = score(&[(&[Segno], &[]), (&[], &[DaSegno])]);
+        headers[1].repeat_open = true;
+        headers[1].repeat_close = 1;
+        // the way back plays the repeat once
+        assert_eq!(played(&headers), [0, 1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn the_way_back_plays_the_last_ending() {
+        // |: M0 | M1[1.] :| M2[2.] To Coda | M3 D.S. al Coda | M4 coda
+        let mut headers = score(&[
+            (&[Segno], &[]),
+            (&[], &[]),
+            (&[], &[DaCoda]),
+            (&[], &[DaSegnoAlCoda]),
+            (&[Coda], &[]),
+        ]);
+        headers[0].repeat_open = true;
+        headers[1].repeat_alternative = 0b01;
+        headers[1].repeat_close = 1;
+        headers[2].repeat_alternative = 0b10;
+        assert_eq!(played(&headers), [0, 1, 0, 2, 3, 0, 2, 4]);
+    }
+
+    #[test]
+    fn a_jump_lands_on_the_nearest_sign() {
+        // the D.S. goes back to the segno before it, To Coda on to the coda
+        // after it
+        let headers = score(&[
+            (&[Segno, Coda], &[]),
+            (&[Segno], &[]),
+            (&[], &[DaCoda]),
+            (&[], &[DaSegnoAlCoda]),
+            (&[Coda], &[]),
+        ]);
+        assert_eq!(played(&headers), [0, 1, 2, 3, 1, 2, 4]);
+    }
+
+    #[test]
+    fn al_coda_without_a_coda_plays_on_to_the_end() {
+        let headers = score(&[
+            (&[Segno], &[]),
+            (&[], &[DaCoda]),
+            (&[], &[DaSegnoAlCoda]),
+            (&[], &[]),
+        ]);
+        assert_eq!(played(&headers), [0, 1, 2, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_coda_repeats_as_written() {
+        let mut headers = score(&[
+            (&[Segno], &[]),
+            (&[], &[DaCoda]),
+            (&[], &[DaSegnoAlCoda]),
+            (&[Coda], &[]),
+            (&[], &[]),
+        ]);
+        headers[4].repeat_close = 1;
+        assert_eq!(played(&headers), [0, 1, 2, 0, 1, 3, 4, 3, 4]);
     }
 }

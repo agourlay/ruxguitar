@@ -477,7 +477,8 @@ mod tests {
         let song = parse_gp_file(FILE_PATH).unwrap();
         let builder = MidiBuilder::new();
         let events = builder.build_for_song(&song);
-        let events_len = 5740;
+        // the D.S. al Coda plays measures 18 to 25 twice
+        let events_len = 6670;
         assert_eq!(events.len(), events_len);
         assert_eq!(events[0].tick, 1);
         let mut sequencer = MidiSequencer::new(events.clone());

@@ -15,12 +15,12 @@ use crate::parser::gp67::file_system::GpxFileSystem;
 use crate::parser::model::{
     BEND_EFFECT_MAX_POSITION_LENGTH, Beat, BeatEffects, BeatStroke, BeatStrokeDirection,
     BendEffect, BendPoint, Chord, DEFAULT_BANK, DEFAULT_PERCUSSION_BANK, DEFAULT_VELOCITY,
-    DURATION_SIXTEENTH, DURATION_SIXTY_FOURTH, DURATION_THIRTY_SECOND, Duration, GP_BEND_SEMITONE,
-    GpVersion, GraceEffect, GraceEffectTransition, HarmonicEffect, KeySignature, MAX_VOICES,
-    Marker, Measure, MeasureHeader, MidiChannel, NATURAL_FREQUENCIES, Note, NoteEffect, NoteType,
-    QUARTER, QUARTER_TIME, SEMITONE_LENGTH, SlapEffect, SlideType, Song, SongInfo, Tempo,
-    TempoChange, Track, TremoloBarEffect, TremoloPickingEffect, TrillEffect, TripletFeel, Voice,
-    convert_velocity, round_half_up,
+    DURATION_SIXTEENTH, DURATION_SIXTY_FOURTH, DURATION_THIRTY_SECOND, DirectionJump,
+    DirectionTarget, Duration, GP_BEND_SEMITONE, GpVersion, GraceEffect, GraceEffectTransition,
+    HarmonicEffect, KeySignature, MAX_VOICES, Marker, Measure, MeasureHeader, MidiChannel,
+    NATURAL_FREQUENCIES, Note, NoteEffect, NoteType, QUARTER, QUARTER_TIME, SEMITONE_LENGTH,
+    SlapEffect, SlideType, Song, SongInfo, Tempo, TempoChange, Track, TremoloBarEffect,
+    TremoloPickingEffect, TrillEffect, TripletFeel, Voice, convert_velocity, round_half_up,
 };
 
 /// Position units used by GPX bend/whammy offsets (a full bar = 100%).
@@ -304,6 +304,17 @@ fn build_measure_header(mbar: &GpxMasterBar, start: u32) -> MeasureHeader {
             color: 0,
         });
     }
+
+    header.targets = mbar
+        .direction_targets
+        .iter()
+        .filter_map(|name| DirectionTarget::from_name(name))
+        .collect();
+    header.jumps = mbar
+        .direction_jumps
+        .iter()
+        .filter_map(|name| DirectionJump::from_name(name))
+        .collect();
 
     header
 }
@@ -930,6 +941,26 @@ mod tests {
         assert_eq!(first.tempo_at(first.start + 2 * QUARTER_TIME), 90);
         assert_eq!(first.tempo_at(first.start + 3 * QUARTER_TIME), 50);
         assert_eq!(song.measure_headers[1].tempo.value, 50);
+    }
+
+    #[test]
+    fn navigation_signs_land_on_their_measures() {
+        let xml = br"<GPIF><MasterBars>
+          <MasterBar><Directions><Target>Segno</Target></Directions></MasterBar>
+          <MasterBar><Directions> <Jump> DaCoda </Jump> </Directions></MasterBar>
+          <MasterBar><Directions><Jump>DaSegnoAlCoda</Jump><Jump>Unknown</Jump></Directions></MasterBar>
+          <MasterBar><Directions><Target>Coda</Target><Target>Fine</Target></Directions></MasterBar>
+        </MasterBars></GPIF>";
+        let song = build_from_gpif(xml, GpifVersion::Gp7, GpVersion::GP7).unwrap();
+        let headers = &song.measure_headers;
+        assert_eq!(headers[0].targets, [DirectionTarget::Segno]);
+        assert_eq!(headers[1].jumps, [DirectionJump::DaCoda]);
+        assert_eq!(headers[2].jumps, [DirectionJump::DaSegnoAlCoda]);
+        assert_eq!(
+            headers[3].targets,
+            [DirectionTarget::Coda, DirectionTarget::Fine]
+        );
+        assert!(headers[0].jumps.is_empty() && headers[1].targets.is_empty());
     }
 
     use crate::parser::gp67::document::GpxTrack;

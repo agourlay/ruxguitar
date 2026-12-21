@@ -353,6 +353,15 @@ fn read_master_bars(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
             mbar.marker_text =
                 child_text(section, "Text").map(|t| t.replace('\n', "").trim().to_string());
         }
+        if let Some(directions) = child(node, "Directions") {
+            let names = |name| {
+                element_children(directions, name)
+                    .map(|n| element_text(n).trim().to_string())
+                    .collect()
+            };
+            mbar.direction_targets = names("Target");
+            mbar.direction_jumps = names("Jump");
+        }
 
         gpx.master_bars.push(mbar);
     }
