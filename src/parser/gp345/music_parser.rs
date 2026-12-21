@@ -28,7 +28,6 @@ impl MusicParser {
 
         if song_version >= GpVersion::GP5 {
             // skip directions & master reverb
-            { let d: Vec<i16> = i[..38].chunks(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect(); if d.iter().any(|&m| m > 0) { eprintln!("DIRS {:?} {:?}", self.song.song_info.name, d); } else { eprintln!("NODIRS"); } }
             i = skip(i, 42);
         }
 
