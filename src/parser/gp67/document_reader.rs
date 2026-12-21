@@ -406,6 +406,11 @@ fn read_beats(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
             ..Default::default()
         };
 
+        // GP7 writes the whammy bar as an element, GPX as properties
+        if let Some(whammy) = child(node, "Whammy") {
+            read_whammy(&mut beat.whammy_bar, whammy);
+        }
+
         if let Some(properties) = child(node, "Properties") {
             for property in element_children(properties, "Property") {
                 match attr(property, "name") {
@@ -508,17 +513,34 @@ fn direction_of(property: Node) -> Option<GpxDirection> {
 /// One point of a bend or whammy bar curve, from the property name without
 /// its `Bend` or `WhammyBar` prefix.
 fn read_curve_point(curve: &mut GpxBendCurve, point: &str, property: Node) {
-    let slot = match point {
-        "OriginValue" => &mut curve.origin_value,
-        "MiddleValue" => &mut curve.middle_value,
-        "DestinationValue" => &mut curve.destination_value,
-        "OriginOffset" => &mut curve.origin_offset,
-        "MiddleOffset1" => &mut curve.middle_offset_1,
-        "MiddleOffset2" => &mut curve.middle_offset_2,
-        "DestinationOffset" => &mut curve.destination_offset,
-        _ => return,
-    };
-    *slot = child_int_opt(property, "Float");
+    if let Some(slot) = curve_point(curve, point) {
+        *slot = child_int_opt(property, "Float");
+    }
+}
+
+/// The whammy bar of a GP7 beat: its `Whammy` element holds the curve points
+/// as attributes, named like the GPX properties but in lower camel case.
+fn read_whammy(curve: &mut GpxBendCurve, whammy: Node) {
+    curve.enabled = true;
+    for attribute in whammy.attributes() {
+        if let Some(slot) = curve_point(curve, attribute.name()) {
+            *slot = to_int(attribute.value());
+        }
+    }
+}
+
+/// The point of a curve a GPX property or a GP7 attribute names.
+fn curve_point<'a>(curve: &'a mut GpxBendCurve, name: &str) -> Option<&'a mut Option<i32>> {
+    Some(match name {
+        "OriginValue" | "originValue" => &mut curve.origin_value,
+        "MiddleValue" | "middleValue" => &mut curve.middle_value,
+        "DestinationValue" | "destinationValue" => &mut curve.destination_value,
+        "OriginOffset" | "originOffset" => &mut curve.origin_offset,
+        "MiddleOffset1" | "middleOffset1" => &mut curve.middle_offset_1,
+        "MiddleOffset2" | "middleOffset2" => &mut curve.middle_offset_2,
+        "DestinationOffset" | "destinationOffset" => &mut curve.destination_offset,
+        _ => return None,
+    })
 }
 
 fn read_rhythms(root: Node, gpx: &mut GpxDocument) -> Result<(), RuxError> {
@@ -689,6 +711,30 @@ mod tests {
         ] {
             assert!(read_document(xml, GpifVersion::Gp7).is_err());
         }
+    }
+
+    #[test]
+    fn a_gp7_whammy_element_is_read_like_the_gpx_properties() {
+        let gp7 = r#"<GPIF><Beats><Beat id="0"><Whammy originValue="0.000000" middleValue="-100.000000" destinationValue="0.000000" originOffset="0.000000" middleOffset1="50.000000" middleOffset2="50.000000" destinationOffset="100.000000" /></Beat></Beats></GPIF>"#;
+        let gpx = r#"<GPIF><Beats><Beat id="0"><Properties>
+            <Property name="WhammyBar"><Enable /></Property>
+            <Property name="WhammyBarOriginValue"><Float>0.000000</Float></Property>
+            <Property name="WhammyBarMiddleValue"><Float>-100.000000</Float></Property>
+            <Property name="WhammyBarDestinationValue"><Float>0.000000</Float></Property>
+            <Property name="WhammyBarOriginOffset"><Float>0.000000</Float></Property>
+            <Property name="WhammyBarMiddleOffset1"><Float>50.000000</Float></Property>
+            <Property name="WhammyBarMiddleOffset2"><Float>50.000000</Float></Property>
+            <Property name="WhammyBarDestinationOffset"><Float>100.000000</Float></Property>
+        </Properties></Beat></Beats></GPIF>"#;
+        let whammy = |xml| {
+            let mut doc = read_document(xml, GpifVersion::Gp7).unwrap();
+            doc.beats.remove(0).whammy_bar
+        };
+        let curve = whammy(gp7);
+        assert_eq!(curve, whammy(gpx));
+        assert!(curve.enabled);
+        assert_eq!(curve.middle_value, Some(-100));
+        assert_eq!(curve.destination_offset, Some(100));
     }
 
     // Only fixtures committed to the repo (test-files/ is otherwise gitignored).

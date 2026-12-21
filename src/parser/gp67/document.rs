@@ -81,7 +81,7 @@ pub struct GpxVoice {
 /// A bend or whammy bar curve: a value at the origin, an optional middle
 /// held between two offsets, and a destination. GPX stores the bend of a note
 /// and the whammy bar of a beat with the same properties.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct GpxBendCurve {
     pub enabled: bool,
     pub origin_value: Option<i32>,
