@@ -315,6 +315,17 @@ mod tests {
     }
 
     #[test]
+    fn parse_gp5_cyrillic_track_names() {
+        init_logger();
+        // saved by a Russian Guitar Pro: its text is Windows-1251
+        const FILE_PATH: &str = "test-files/Mastodon - Oblivion.gp5";
+        let song = parse_gp_file(FILE_PATH).unwrap();
+        let names: Vec<&str> = song.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"Дорожка 1"), "{names:?}");
+        assert!(names.contains(&"Ударные"), "{names:?}");
+    }
+
+    #[test]
     fn parse_gp5_10_bleed() {
         init_logger();
         const FILE_PATH: &str = "test-files/Meshuggah - Bleed.gp5";

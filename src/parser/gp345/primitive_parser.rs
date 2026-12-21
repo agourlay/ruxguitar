@@ -1,4 +1,4 @@
-use encoding_rs::WINDOWS_1252;
+use encoding_rs::{WINDOWS_1251, WINDOWS_1252};
 use nom::combinator::{flat_map, map};
 use nom::{IResult, Parser, bytes, number};
 
@@ -31,13 +31,42 @@ pub fn skip(i: &[u8], n: usize) -> &[u8] {
     i.get(n..).unwrap_or(&[])
 }
 
-/// Decode a file's text: UTF-8 as TuxGuitar reads it, and Windows-1252, the
-/// encoding of Guitar Pro itself, for the bytes that are not valid UTF-8.
+/// Decode a file's text: UTF-8 as TuxGuitar reads it, otherwise the ANSI code
+/// page of the machine that saved the file, which the file does not record:
+/// Windows-1251 when the bytes read as Cyrillic, else Windows-1252, the
+/// encoding of Guitar Pro itself.
 pub fn make_string(i: &[u8]) -> String {
-    match std::str::from_utf8(i) {
-        Ok(text) => text.to_string(),
-        Err(_) => WINDOWS_1252.decode_without_bom_handling(i).0.into_owned(),
+    if let Ok(text) = std::str::from_utf8(i) {
+        return text.to_string();
     }
+    let cyrillic = WINDOWS_1251.decode_without_bom_handling(i).0;
+    if reads_as_cyrillic(&cyrillic) {
+        cyrillic.into_owned()
+    } else {
+        WINDOWS_1252.decode_without_bom_handling(i).0.into_owned()
+    }
+}
+
+/// Whether text decoded as Windows-1251 is Cyrillic rather than the accented
+/// Latin of Windows-1252.
+///
+/// Both code pages keep ASCII and put their letters in the high bytes, but a
+/// Cyrillic word is made of high bytes only, while Latin accents sit among
+/// ASCII letters. Each pair of neighbouring letters with a non-ASCII one votes:
+/// for Cyrillic when both are non-ASCII, for Latin when one is ASCII. A tie,
+/// such as a lone non-ASCII letter, stays Windows-1252.
+fn reads_as_cyrillic(text: &str) -> bool {
+    let votes: i32 = text
+        .chars()
+        .zip(text.chars().skip(1))
+        .filter(|(a, b)| a.is_alphabetic() && b.is_alphabetic())
+        .map(|(a, b)| match (a.is_ascii(), b.is_ascii()) {
+            (true, true) => 0,
+            (false, false) => 1,
+            _ => -1,
+        })
+        .sum();
+    votes > 0
 }
 
 /// Parse string of length `len`; a negative length reads nothing.
@@ -108,6 +137,7 @@ mod tests {
         make_string, parse_byte_size_string, parse_int_byte_sized_string, parse_int_sized_string,
         skip,
     };
+    use encoding_rs::{WINDOWS_1251, WINDOWS_1252};
 
     #[test]
     fn text_is_utf8_or_else_windows_1252() {
@@ -115,6 +145,41 @@ mod tests {
         // the same title as Guitar Pro writes it
         assert_eq!(make_string(b"F\xFCr \xC9lise"), "Für Élise");
         assert_eq!(make_string(b"plain"), "plain");
+    }
+
+    #[test]
+    fn cyrillic_text_is_windows_1251() {
+        for text in [
+            "Ария",
+            "Кино - Группа крови",
+            "Соло (Guitar)",
+            "Ты",
+            "Ёлка",
+            "Їжак",
+        ] {
+            let bytes = WINDOWS_1251.encode(text).0;
+            assert_eq!(make_string(&bytes), text);
+        }
+        // UTF-8 Cyrillic stays UTF-8
+        assert_eq!(make_string("Ария".as_bytes()), "Ария");
+    }
+
+    #[test]
+    fn accented_latin_text_stays_windows_1252() {
+        for text in [
+            "Été",
+            "Ça",
+            "créée",
+            "Größe",
+            "ação",
+            "Mötley Crüe",
+            "Señor Ñandú",
+            "ÉTÉ",
+            "ß",
+        ] {
+            let bytes = WINDOWS_1252.encode(text).0;
+            assert_eq!(make_string(&bytes), text);
+        }
     }
 
     /// An int byte sized string: the Int, the length byte, then the field.
