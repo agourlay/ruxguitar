@@ -13,4 +13,5 @@ mod staff;
 mod tests;
 
 pub use canvas_measure::CanvasMeasure;
+pub use directions::{direction_glyph, direction_text};
 pub use layout::RowSpacing;

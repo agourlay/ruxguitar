@@ -99,6 +99,37 @@ fn end_text(header: &MeasureHeader) -> String {
     fine.into_iter().chain(jumps).collect::<Vec<_>>().join(", ")
 }
 
+/// The mark of the measure in the track overview, one glyph wide: the sign
+/// a jump lands on, else the way its jump goes, back (D.C. and D.S.) or
+/// ahead (To Coda).
+pub fn direction_glyph(header: &MeasureHeader) -> Option<&'static str> {
+    if let Some(sign) = signs(header).next() {
+        return Some(sign);
+    }
+    header.jumps.first().map(|jump| match jump {
+        DirectionJump::DaCoda | DirectionJump::DaDoubleCoda => "\u{21AA}", // ↪
+        _ => "\u{21A9}",                                                   // ↩
+    })
+}
+
+/// The signs and jumps of the measure in words, for a tooltip.
+pub fn direction_text(header: &MeasureHeader) -> Option<String> {
+    let targets = header.targets.iter().map(|&target| target_name(target));
+    let jumps = header.jumps.iter().map(|&jump| jump_label(jump));
+    let text = targets.chain(jumps).collect::<Vec<_>>().join(", ");
+    (!text.is_empty()).then_some(text)
+}
+
+const fn target_name(target: DirectionTarget) -> &'static str {
+    match target {
+        DirectionTarget::Segno => "Segno",
+        DirectionTarget::SegnoSegno => "Segno Segno",
+        DirectionTarget::Coda => "Coda",
+        DirectionTarget::DoubleCoda => "Double Coda",
+        DirectionTarget::Fine => "Fine",
+    }
+}
+
 /// A jump as scores write it.
 const fn jump_label(jump: DirectionJump) -> &'static str {
     match jump {

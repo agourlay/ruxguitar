@@ -8,10 +8,12 @@
 //! measure being played gets an inner marker, and a click moves to that
 //! track and measure.
 //!
-//! The band of measure numbers stays on top while the rows scroll under it,
-//! and names a measure's marker when hovered.
+//! The band of measure numbers stays on top while the rows scroll under it.
+//! It marks the measures where playback jumps, from and to, and names a
+//! measure's marker and jumps when hovered.
 
-use crate::parser::model::{Measure, Song};
+use crate::parser::model::{DirectionTarget, Measure, Song};
+use crate::ui::measure::{direction_glyph, direction_text};
 use crate::ui::message::{Message, MixAction};
 use crate::ui::selections::TrackSelection;
 use crate::ui::utils::{TablatureColors, mix, toggle_style};
@@ -31,7 +33,7 @@ use std::cell::{Cell, RefCell};
 const CELL: f32 = 14.0;
 /// From one square to the next, gap included.
 const STEP: f32 = CELL + 1.0;
-/// The band above the squares holding measure numbers and markers.
+/// The band above the squares holding measure numbers, markers and jumps.
 const HEADER: f32 = 14.0;
 /// The track names with their solo and mute toggles.
 const LABEL_WIDTH: f32 = 210.0;
@@ -54,8 +56,14 @@ pub struct TrackOverview {
     /// Per track, its full name and tuning, told when its label is hovered;
     /// empty when it has neither.
     details: Vec<String>,
-    /// Per measure, the title of its marker, which can be empty.
-    markers: Vec<Option<String>>,
+    /// Per measure, the glyph of its navigation sign or jump.
+    glyphs: Vec<Option<&'static str>>,
+    /// Per measure, what to tell when hovered: its marker's title, then its
+    /// signs and jumps.
+    tooltips: Vec<Option<String>>,
+    /// Per measure, whether it has a tick under it: a marker or a fine,
+    /// which has no glyph.
+    ticks: Vec<bool>,
     /// Rows shown before the overview scrolls vertically.
     max_rows: usize,
     cells_cache: Cache,
@@ -95,14 +103,23 @@ impl TrackOverview {
                 .iter()
                 .map(TrackSelection::detail)
                 .collect(),
-            markers: song
+            glyphs: song.measure_headers.iter().map(direction_glyph).collect(),
+            tooltips: song
                 .measure_headers
                 .iter()
                 .map(|header| {
-                    header
-                        .marker
-                        .as_ref()
-                        .map(|marker| marker.title.trim().to_string())
+                    let title = header.marker.as_ref().map(|marker| marker.title.trim());
+                    let title = title.filter(|title| !title.is_empty()).map(str::to_string);
+                    let parts: Vec<String> =
+                        title.into_iter().chain(direction_text(header)).collect();
+                    (!parts.is_empty()).then(|| parts.join(" · "))
+                })
+                .collect(),
+            ticks: song
+                .measure_headers
+                .iter()
+                .map(|header| {
+                    header.marker.is_some() || header.targets.contains(&DirectionTarget::Fine)
                 })
                 .collect(),
             max_rows: rows_for_window(window_height),
@@ -120,14 +137,13 @@ impl TrackOverview {
     }
 
     fn measure_count(&self) -> usize {
-        self.markers.len()
+        self.ticks.len()
     }
 
-    /// The title to tell of a measure's marker: none without a marker, or
-    /// for one left untitled, which only shows its tick.
-    fn marker_title(&self, measure: usize) -> Option<&str> {
-        let title = self.markers.get(measure)?.as_deref()?;
-        (!title.is_empty()).then_some(title)
+    /// What to tell of a measure: none without a marker or a jump, or for
+    /// a marker left untitled, which only shows its tick.
+    fn tooltip(&self, measure: usize) -> Option<&str> {
+        self.tooltips.get(measure)?.as_deref()
     }
 
     /// Rows shown at once: all of them when the window leaves the room.
@@ -553,9 +569,20 @@ impl OverviewCanvas<'_> {
             Size::new(frame.width(), HEADER),
             background,
         );
-        for (measure, marker) in self.overview.markers.iter().enumerate() {
+        for (measure, &tick) in self.overview.ticks.iter().enumerate() {
             let x = measure as f32 * STEP;
-            if measure == 0 || (measure + 1) % 5 == 0 {
+            let glyph = self.overview.glyphs[measure];
+            if let Some(glyph) = glyph {
+                // where playback jumps matters more than the count
+                frame.fill_text(Text {
+                    shaping: Auto,
+                    content: glyph.to_string(),
+                    color: colors.accent,
+                    size: 12.0.into(),
+                    position: Point::new(x + 1.0, y),
+                    ..Text::default()
+                });
+            } else if measure == 0 || (measure + 1) % 5 == 0 {
                 frame.fill_text(Text {
                     shaping: Auto,
                     content: (measure + 1).to_string(),
@@ -565,7 +592,7 @@ impl OverviewCanvas<'_> {
                     ..Text::default()
                 });
             }
-            if marker.is_some() {
+            if tick {
                 frame.fill_rectangle(
                     Point::new(x, y + HEADER - 3.0),
                     Size::new(CELL, 2.0),
@@ -575,11 +602,11 @@ impl OverviewCanvas<'_> {
         }
     }
 
-    /// The titled marker under the cursor, when it is over the header.
-    fn hovered_marker(&self, bounds: Rectangle, cursor: Cursor) -> Option<(usize, Point)> {
+    /// The measure with a tooltip under the cursor, when it is over the header.
+    fn hovered_measure(&self, bounds: Rectangle, cursor: Cursor) -> Option<(usize, Point)> {
         let point = cursor.position_in(bounds)?;
         let measure = header_measure_at(point, self.overview.scroll_y())?;
-        self.overview.marker_title(measure)?;
+        self.overview.tooltip(measure)?;
         Some((measure, point))
     }
 
@@ -650,7 +677,7 @@ impl OverviewCanvas<'_> {
 }
 
 impl canvas::Program<Message> for OverviewCanvas<'_> {
-    /// The measure whose marker is hovered, to repaint when it changes.
+    /// The measure whose tooltip shows, to repaint when it changes.
     type State = Option<usize>;
 
     fn update(
@@ -674,12 +701,12 @@ impl canvas::Program<Message> for OverviewCanvas<'_> {
                 )))
             }
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
-                let marker = self
-                    .hovered_marker(bounds, cursor)
+                let measure = self
+                    .hovered_measure(bounds, cursor)
                     .map(|(measure, _)| measure);
-                // the tooltip follows the cursor along its marker
-                (marker.is_some() || *hovered != marker).then(|| {
-                    *hovered = marker;
+                // the tooltip follows the cursor along its measure
+                (measure.is_some() || *hovered != measure).then(|| {
+                    *hovered = measure;
                     Action::request_redraw()
                 })
             }
@@ -732,8 +759,8 @@ impl canvas::Program<Message> for OverviewCanvas<'_> {
             });
         let mut layers = vec![cells, focus.into_geometry(), header];
 
-        if let Some((measure, point)) = self.hovered_marker(bounds, cursor)
-            && let Some(title) = self.overview.marker_title(measure)
+        if let Some((measure, point)) = self.hovered_measure(bounds, cursor)
+            && let Some(title) = self.overview.tooltip(measure)
         {
             let mut tooltip = Frame::new(renderer, bounds.size());
             self.paint_tooltip(&mut tooltip, theme, title, point);
@@ -809,12 +836,60 @@ mod tests {
             ..Default::default()
         };
         let overview = TrackOverview::new(&song, 400.0);
-        assert_eq!(overview.marker_title(0), None);
-        assert_eq!(overview.marker_title(1), Some("Intro"));
+        assert_eq!(overview.tooltip(0), None);
+        assert_eq!(overview.tooltip(1), Some("Intro"));
         // untitled: it keeps its tick, without a tooltip
-        assert_eq!(overview.markers[2], Some(String::new()));
-        assert_eq!(overview.marker_title(2), None);
-        assert_eq!(overview.marker_title(9), None);
+        assert!(overview.ticks[2]);
+        assert_eq!(overview.tooltip(2), None);
+        assert_eq!(overview.tooltip(9), None);
+    }
+
+    #[test]
+    fn the_measures_playback_jumps_from_and_to_are_marked() {
+        use crate::parser::model::{DirectionJump, Marker, MeasureHeader};
+        let song = Song {
+            measure_headers: vec![
+                MeasureHeader::default(),
+                MeasureHeader {
+                    marker: Some(Marker {
+                        title: "Theme".to_string(),
+                        color: 0,
+                    }),
+                    targets: vec![DirectionTarget::Segno],
+                    ..Default::default()
+                },
+                MeasureHeader {
+                    jumps: vec![DirectionJump::DaCoda],
+                    ..Default::default()
+                },
+                MeasureHeader {
+                    jumps: vec![DirectionJump::DaSegnoAlCoda],
+                    ..Default::default()
+                },
+                MeasureHeader {
+                    targets: vec![DirectionTarget::Fine],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let overview = TrackOverview::new(&song, 400.0);
+        assert_eq!(
+            overview.glyphs,
+            [
+                None,
+                Some("\u{1D10B}"),
+                Some("\u{21AA}"),
+                Some("\u{21A9}"),
+                None
+            ]
+        );
+        assert_eq!(overview.tooltip(1), Some("Theme · Segno"));
+        assert_eq!(overview.tooltip(2), Some("To Coda"));
+        assert_eq!(overview.tooltip(3), Some("D.S. al Coda"));
+        // the fine has no glyph: a tick shows it can be hovered
+        assert_eq!(overview.tooltip(4), Some("Fine"));
+        assert_eq!(overview.ticks, [false, true, false, false, true]);
     }
 
     #[test]
