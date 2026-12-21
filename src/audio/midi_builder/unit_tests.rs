@@ -214,8 +214,27 @@ fn a_grace_note_on_the_beat_delays_the_note() {
     let length = grace.duration_time() as u32;
     let mut note = span(QUARTER_TIME * 4, QUARTER_TIME);
     let mut builder = MidiBuilder::new();
-    builder.add_grace_note(OUTPUT, &grace, 44, 120, &mut note, 0);
+    assert!(builder.add_grace_note(OUTPUT, &grace, 44, 120, &mut note, 0));
     assert_eq!(note, span(QUARTER_TIME * 4 + length, QUARTER_TIME - length));
+    assert_eq!(
+        notes_played(&builder.events),
+        [(QUARTER_TIME * 4, 44, length)]
+    );
+}
+
+#[test]
+fn a_grace_note_on_the_beat_as_long_as_its_note_silences_it() {
+    let grace = GraceEffect {
+        duration: 3,
+        is_on_beat: true,
+        ..Default::default()
+    };
+    let length = grace.duration_time() as u32;
+    // a sixteenth grace on a sixteenth note: the note would start where the
+    // next one does, and its release would cut that one
+    let mut note = span(QUARTER_TIME * 4, length);
+    let mut builder = MidiBuilder::new();
+    assert!(!builder.add_grace_note(OUTPUT, &grace, 44, 120, &mut note, 0));
     assert_eq!(
         notes_played(&builder.events),
         [(QUARTER_TIME * 4, 44, length)]

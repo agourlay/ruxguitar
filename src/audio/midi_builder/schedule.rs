@@ -218,7 +218,7 @@ impl MidiBuilder {
         }
 
         if let Some(grace) = &note.effect.grace {
-            self.add_grace_note(
+            let sounds = self.add_grace_note(
                 output,
                 grace,
                 fret_key(grace.fret),
@@ -226,6 +226,9 @@ impl MidiBuilder {
                 &mut span,
                 tick_offset,
             );
+            if !sounds {
+                return;
+            }
         }
 
         match action {
@@ -279,6 +282,9 @@ impl MidiBuilder {
     /// with too little room before the note, delays the note instead. The
     /// room is counted in playback time, where `tick_offset` places the
     /// measure: the first beat of the song has none, but it does once repeated.
+    /// Returns whether the note has any time left to sound: a grace note as
+    /// long as its note takes all of it, and the note is not played, as its
+    /// release would land on the next note and cut it.
     pub(super) fn add_grace_note(
         &mut self,
         output: Output,
@@ -287,7 +293,7 @@ impl MidiBuilder {
         tempo: u32,
         span: &mut Span,
         tick_offset: i64,
-    ) {
+    ) -> bool {
         let grace_length = grace.duration_time() as u32;
         let grace_duration = if grace.is_dead {
             apply_static_duration(tempo, DEFAULT_DURATION_DEAD, grace_length)
@@ -304,6 +310,7 @@ impl MidiBuilder {
             duration: grace_duration,
         };
         self.add_note(output, grace_key, grace_span, grace.velocity);
+        span.duration > 0
     }
 
     /// Fill the note's span with notes of `step` ticks, alternating between

@@ -152,9 +152,8 @@ impl MidiBuilder {
             channel,
         ));
         // always release the key, at least a tick later: a note left without
-        // a duration (e.g. one an on-beat grace note took all the time of)
-        // would otherwise ring until a later note-off on the same key and
-        // channel, which may never come on a track's effect channel
+        // a duration would otherwise ring until a later note-off on the same
+        // key and channel, which may never come on a track's effect channel
         let end = span.end().max(span.start + 1);
         self.add_event(MidiEvent::new_note_off(end, output.source, key, channel));
     }
