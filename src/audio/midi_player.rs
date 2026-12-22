@@ -17,7 +17,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -50,6 +50,9 @@ pub struct AudioPlayer {
     /// Latest tick reached by the audio callback, and the UI wake-up signal.
     current_tick: Arc<AtomicU32>,
     beat_notify: Arc<Notify>,
+    /// Why the current stream died, set by its error callback. Each stream
+    /// gets its own, so a late error of a closed one goes nowhere.
+    stream_failure: Arc<OnceLock<cpal::Error>>,
     timeline: Rc<PlaybackTimeline>,
 }
 
@@ -99,6 +102,7 @@ impl AudioPlayer {
             sound_font,
             current_tick,
             beat_notify,
+            stream_failure: Arc::default(),
             timeline,
         })
     }
@@ -230,8 +234,58 @@ impl AudioPlayer {
     pub fn stop(&mut self) {
         // Dropping the stream stops callbacks before resetting the cursor.
         self.transport = Transport::Stopped;
+        self.stream_failure = Arc::default();
         self.seek(self.timeline.start_tick(), FIRST_TICK);
         self.beat_notify.notify_one();
+    }
+
+    /// Deal with an error that ended the stream, if any. Returns why playback
+    /// stopped, when it did.
+    ///
+    /// A stream to rebuild, as when Windows changes its default device, is
+    /// reopened on the default device and plays on. Without its device, as
+    /// when it is unplugged, the player stops. Either way the position is
+    /// kept, for playing again to resume from there.
+    pub fn handle_stream_failure(&mut self) -> Option<String> {
+        let failure = self.stream_failure.get()?.clone();
+        let was_playing = self.is_playing();
+        self.transport = Transport::Stopped;
+        self.stream_failure = Arc::default();
+        // the notes ringing at the time must not come back with the next stream
+        self.synthesizer.lock().unwrap().silence();
+        if failure.kind() != cpal::ErrorKind::StreamInvalidated {
+            Some(failure.to_string())
+        } else if was_playing {
+            self.open_stream().err()
+        } else {
+            // the next play opens a new stream anyway
+            None
+        }
+    }
+
+    /// Play on a new stream to the default device.
+    fn open_stream(&mut self) -> Result<(), String> {
+        self.stream_failure = Arc::default();
+        let stream = new_output_stream(
+            self.sequencer.clone(),
+            self.player_params.clone(),
+            self.synthesizer.clone(),
+            self.sound_font.clone(),
+            self.current_tick.clone(),
+            self.beat_notify.clone(),
+            self.stream_failure.clone(),
+        )
+        .map_err(|e| format!("Failed to create audio stream: {e}"))?;
+        self.transport = Transport::Active {
+            stream,
+            state: StreamState::Playing,
+        };
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn fail_stream(&self, error: &cpal::Error) {
+        on_stream_error(error, &self.stream_failure, &self.beat_notify);
     }
 
     /// Failed transitions leave the transport in its previous state.
@@ -240,21 +294,7 @@ impl AudioPlayer {
             self.request_count_in();
         }
         let result = match &mut self.transport {
-            Transport::Stopped => new_output_stream(
-                self.sequencer.clone(),
-                self.player_params.clone(),
-                self.synthesizer.clone(),
-                self.sound_font.clone(),
-                self.current_tick.clone(),
-                self.beat_notify.clone(),
-            )
-            .map(|stream| {
-                self.transport = Transport::Active {
-                    stream,
-                    state: StreamState::Playing,
-                }
-            })
-            .map_err(|e| format!("Failed to create audio stream: {e}")),
+            Transport::Stopped => self.open_stream(),
             Transport::Active { stream, state } => match state {
                 StreamState::Playing => stream
                     .pause()
@@ -319,6 +359,27 @@ pub enum AudioPlayerError {
     StreamError(String),
 }
 
+/// Whether an error calls for closing its stream. The others are glitches the stream
+/// recovers from, or notices such as a rerouting to another device.
+const fn ends_stream(kind: cpal::ErrorKind) -> bool {
+    matches!(
+        kind,
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::StreamInvalidated
+            | cpal::ErrorKind::HostUnavailable
+    )
+}
+
+/// Keep the error that ended the stream, and wake the UI up to handle it.
+fn on_stream_error(error: &cpal::Error, failure: &OnceLock<cpal::Error>, beat_notify: &Notify) {
+    log::error!("an error occurred on stream: {error}");
+    if ends_stream(error.kind()) {
+        // the first error is the cause, the next ones its consequences
+        let _ = failure.set(error.clone());
+        beat_notify.notify_one();
+    }
+}
+
 fn new_output_stream(
     sequencer: Arc<Mutex<MidiSequencer>>,
     player_params: Arc<MidiPlayerParams>,
@@ -326,6 +387,7 @@ fn new_output_stream(
     sound_font: Arc<SoundFont>,
     current_tick: Arc<AtomicU32>,
     beat_notify: Arc<Notify>,
+    stream_failure: Arc<OnceLock<cpal::Error>>,
 ) -> Result<cpal::Stream, AudioPlayerError> {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
@@ -359,6 +421,7 @@ fn new_output_stream(
         prime_synthesizer(&sequencer_guard, &mut synthesizer_guard.synth);
     }
 
+    let failure_notify = beat_notify.clone();
     let mut renderer = StreamRenderer::new(
         sequencer,
         player_params,
@@ -368,7 +431,8 @@ fn new_output_stream(
         sample_rate,
         channel_count,
     );
-    let err_fn = |err| log::error!("an error occurred on stream: {err}");
+    let err_fn =
+        move |error: cpal::Error| on_stream_error(&error, &stream_failure, &failure_notify);
     let stream = device.build_output_stream(
         stream_config,
         move |output: &mut [f32], info: &cpal::OutputCallbackInfo| {

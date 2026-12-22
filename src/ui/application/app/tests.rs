@@ -49,6 +49,40 @@ fn following_playback_never_seeks_the_player_or_rewrites_the_session() {
 }
 
 #[test]
+fn a_lost_audio_device_stops_playback_where_it_is() {
+    use cpal::{Error, ErrorKind};
+    let mut app = app_with_demo_song();
+    let _ = app.update(Message::TrackOverviewMeasure(0, 2));
+    let tick = app.current_tick.load(std::sync::atomic::Ordering::Relaxed);
+
+    // a glitch the stream recovers from
+    app.player()
+        .unwrap()
+        .fail_stream(&Error::new(ErrorKind::Xrun));
+    assert!(app.player_mut().unwrap().handle_stream_failure().is_none());
+
+    let lost = Error::new(ErrorKind::DeviceNotAvailable);
+    app.player().unwrap().fail_stream(&lost);
+    assert!(app.handle(Message::FocusTick(tick)).units() > 0);
+    assert!(!app.player().unwrap().is_playing());
+    let song = app.song.as_ref().unwrap();
+    assert_eq!(song.tablature.focused_measure(), 2);
+    assert_eq!(app.config.session().measure_index, 2);
+    // reported once
+    assert!(app.player_mut().unwrap().handle_stream_failure().is_none());
+
+    // a stream to rebuild is no error: there is nothing to report
+    let invalidated = Error::new(ErrorKind::StreamInvalidated);
+    app.player().unwrap().fail_stream(&invalidated);
+    assert!(app.player_mut().unwrap().handle_stream_failure().is_none());
+
+    // stopping drops an error not handled yet
+    app.player().unwrap().fail_stream(&lost);
+    let _ = app.update(Message::StopPlayer);
+    assert!(app.player_mut().unwrap().handle_stream_failure().is_none());
+}
+
+#[test]
 fn changing_tracks_preserves_the_beat_without_seeking() {
     let mut app = app_with_demo_song();
     let _ = app.update(Message::TablatureResized(Size::new(1024.0, 420.0)));

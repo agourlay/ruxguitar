@@ -53,7 +53,17 @@ impl RuxApplication {
             return Task::done(Message::StopPlayer);
         }
         song.tablature.focus_on_tick(tick);
-        follow_page(&mut song.tablature)
+        let failure = song
+            .player
+            .as_mut()
+            .and_then(AudioPlayer::handle_stream_failure);
+        let follow = follow_page(&mut song.tablature);
+        let Some(failure) = failure else {
+            return follow;
+        };
+        self.persist_session();
+        let error = Message::ReportError(format!("Playback stopped: {failure}"));
+        Task::batch([follow, Task::done(error)])
     }
 
     /// The press on the tablature was released: settle the selection, the
