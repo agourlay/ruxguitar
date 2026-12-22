@@ -13,7 +13,7 @@
 //! measure's marker and jumps when hovered.
 
 use crate::parser::model::{DirectionTarget, Measure, Song};
-use crate::ui::measure::{direction_glyph, direction_text};
+use crate::ui::measure::{DirectionMark, direction_mark, direction_text, draw_direction_mark};
 use crate::ui::message::{Message, MixAction};
 use crate::ui::selections::TrackSelection;
 use crate::ui::utils::{TablatureColors, mix, toggle_style};
@@ -56,13 +56,13 @@ pub struct TrackOverview {
     /// Per track, its full name and tuning, told when its label is hovered;
     /// empty when it has neither.
     details: Vec<String>,
-    /// Per measure, the glyph of its navigation sign or jump.
-    glyphs: Vec<Option<&'static str>>,
+    /// Per measure, the mark of its navigation sign or jump.
+    marks: Vec<Option<DirectionMark>>,
     /// Per measure, what to tell when hovered: its marker's title, then its
     /// signs and jumps.
     tooltips: Vec<Option<String>>,
     /// Per measure, whether it has a tick under it: a marker or a fine,
-    /// which has no glyph.
+    /// which has no mark.
     ticks: Vec<bool>,
     /// Rows shown before the overview scrolls vertically.
     max_rows: usize,
@@ -103,7 +103,7 @@ impl TrackOverview {
                 .iter()
                 .map(TrackSelection::detail)
                 .collect(),
-            glyphs: song.measure_headers.iter().map(direction_glyph).collect(),
+            marks: song.measure_headers.iter().map(direction_mark).collect(),
             tooltips: song
                 .measure_headers
                 .iter()
@@ -571,17 +571,11 @@ impl OverviewCanvas<'_> {
         );
         for (measure, &tick) in self.overview.ticks.iter().enumerate() {
             let x = measure as f32 * STEP;
-            let glyph = self.overview.glyphs[measure];
-            if let Some(glyph) = glyph {
+            if let Some(mark) = self.overview.marks[measure] {
                 // where playback jumps matters more than the count
-                frame.fill_text(Text {
-                    shaping: Auto,
-                    content: glyph.to_string(),
-                    color: colors.accent,
-                    size: 12.0.into(),
-                    position: Point::new(x + 1.0, y),
-                    ..Text::default()
-                });
+                // above the tick a marker draws at the bottom of the band
+                let origin = Point::new(x + 1.0, y + 1.0);
+                draw_direction_mark(frame, mark, origin, HEADER - 4.0, colors.accent);
             } else if measure == 0 || (measure + 1) % 5 == 0 {
                 frame.fill_text(Text {
                     shaping: Auto,
@@ -874,20 +868,14 @@ mod tests {
             ..Default::default()
         };
         let overview = TrackOverview::new(&song, 400.0);
-        assert_eq!(
-            overview.glyphs,
-            [
-                None,
-                Some("\u{1D10B}"),
-                Some("\u{21AA}"),
-                Some("\u{21A9}"),
-                None
-            ]
-        );
+        assert!(matches!(overview.marks[1], Some(DirectionMark::Sign(_))));
+        assert_eq!(overview.marks[2], Some(DirectionMark::Ahead));
+        assert_eq!(overview.marks[3], Some(DirectionMark::Back));
+        assert_eq!((overview.marks[0], overview.marks[4]), (None, None));
         assert_eq!(overview.tooltip(1), Some("Theme · Segno"));
         assert_eq!(overview.tooltip(2), Some("To Coda"));
         assert_eq!(overview.tooltip(3), Some("D.S. al Coda"));
-        // the fine has no glyph: a tick shows it can be hovered
+        // the fine has no mark: a tick shows it can be hovered
         assert_eq!(overview.tooltip(4), Some("Fine"));
         assert_eq!(overview.ticks, [false, true, false, false, true]);
     }

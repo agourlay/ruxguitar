@@ -17,7 +17,7 @@ use crate::parser::model::{
 const ROW_ALT_ENDING: f32 = 13.0;
 pub(super) const ROW_MARKER: f32 = 15.0;
 // Navigation signs (segno, coda) and jumps (D.S. al Coda), a little taller
-// for the sign glyphs.
+// for the signs.
 pub(super) const ROW_DIRECTION: f32 = 17.0;
 const ROW_SIGNATURE: f32 = 11.0;
 pub(super) const ROW_CHORD: f32 = 11.0;
