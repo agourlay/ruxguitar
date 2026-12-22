@@ -115,12 +115,7 @@ pub struct MidiSequencer {
 
 impl MidiSequencer {
     pub fn new(sorted_events: Vec<MidiEvent>) -> Self {
-        assert!(
-            sorted_events
-                .as_slice()
-                .windows(2)
-                .all(|w| w[0].tick <= w[1].tick)
-        );
+        assert!(sorted_events.windows(2).all(|w| w[0].tick <= w[1].tick));
         Self {
             loop_region: None,
             last_tick: 0,

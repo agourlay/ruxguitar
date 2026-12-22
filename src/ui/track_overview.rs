@@ -496,7 +496,7 @@ fn cell_at(point: Point, tracks: usize, measures: usize, scroll_y: f32) -> Optio
 /// canvas, is under a point.
 fn header_measure_at(point: Point, scroll_y: f32) -> Option<usize> {
     let in_header = point.x >= 0.0 && (scroll_y..scroll_y + HEADER).contains(&point.y);
-    in_header.then(|| (point.x / STEP) as usize)
+    in_header.then_some((point.x / STEP) as usize)
 }
 
 /// The vertical offset bringing `track`'s row into a view at `offset`
