@@ -25,6 +25,10 @@ pub enum GpifVersion {
 /// documents nest ~15 levels.
 const MAX_XML_NESTING: i64 = 128;
 
+/// More strings than any instrument of Guitar Pro. A chord diagram claiming
+/// more is corrupt, and allocating what it claims could exhaust the memory.
+const MAX_CHORD_STRINGS: usize = 16;
+
 /// Whether a byte can start an XML element name (conservative superset).
 const fn is_name_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_' || byte == b':' || byte >= 0x80
@@ -265,22 +269,28 @@ fn read_chords(properties: Node, track: &mut GpxTrack) {
             let Some(string_count) = attr_int_opt(diagram, "stringCount") else {
                 continue;
             };
+            // with a corrupt count, the chord keeps its name without frets
+            let string_count = usize::try_from(string_count)
+                .ok()
+                .filter(|&count| count <= MAX_CHORD_STRINGS)
+                .unwrap_or(0);
             let base_fret = attr_int_opt(diagram, "baseFret");
             // one entry per string, like TuxGuitar
             let mut chord = GpxChord {
                 id: attr_int(item, "id"),
                 name: attr(item, "name").map(str::to_string),
                 base_fret,
-                frets: vec![None; string_count.max(0) as usize],
+                frets: vec![None; string_count],
             };
             // prefer the fingering positions and fall back to the frets, like TuxGuitar
             if !read_chord_fingering(diagram, &mut chord.frets) {
                 for fret in element_children(diagram, "Fret") {
                     // the string attribute is zero-based
                     if let Some(string) = attr_int_opt(fret, "string")
-                        && (0..string_count).contains(&string)
+                        && let Ok(string) = usize::try_from(string)
+                        && let Some(slot) = chord.frets.get_mut(string)
                     {
-                        chord.frets[string as usize] = attr_int_opt(fret, "fret");
+                        *slot = attr_int_opt(fret, "fret");
                     }
                 }
             }
@@ -765,6 +775,25 @@ mod tests {
             <Property name="Brush"><Direction>Down</Direction></Property>
         </Properties>"#;
         assert_eq!(brush(both), Some(GpxDirection::Down));
+    }
+
+    #[test]
+    fn a_chord_with_a_corrupt_string_count_keeps_only_its_name() {
+        let frets = |string_count: &str| {
+            let xml = format!(
+                r#"<GPIF><Tracks><Track id="0"><Properties>
+                <Property name="DiagramCollection"><Items><Item id="1" name="Am">
+                <Diagram stringCount="{string_count}" baseFret="0"><Fret string="1" fret="2"/></Diagram>
+                </Item></Items></Property></Properties></Track></Tracks></GPIF>"#
+            );
+            let mut doc = read_document(&xml, GpifVersion::Gp6).unwrap();
+            let chord = doc.tracks.remove(0).chords.remove(0);
+            assert_eq!(chord.name.as_deref(), Some("Am"));
+            chord.frets
+        };
+        assert_eq!(frets("3"), vec![None, Some(2), None]);
+        assert!(frets("2147483647").is_empty());
+        assert!(frets("-1").is_empty());
     }
 
     // Only fixtures committed to the repo (test-files/ is otherwise gitignored).
