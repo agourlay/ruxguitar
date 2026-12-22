@@ -80,8 +80,13 @@ impl RuxApplication {
                 return Task::done(Message::ReportError(format!("Failed to open file: {err}")));
             }
         };
-        let Ok(song) = parse_gp_data(&contents) else {
-            return Task::done(Message::ReportError("Failed to parse GP file".to_string()));
+        let song = match parse_gp_data(&contents) {
+            Ok(song) => song,
+            Err(err) => {
+                return Task::done(Message::ReportError(format!(
+                    "Failed to open GP file: {err}"
+                )));
+            }
         };
         let track_selections = TrackSelection::all_of(&song);
         if track_selections.is_empty() {

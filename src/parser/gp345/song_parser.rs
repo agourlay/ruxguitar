@@ -304,6 +304,8 @@ pub fn parse_gp345_data(file_data: &[u8]) -> Result<Song, RuxError> {
     // make parser and parse music data
     let mut parser = MusicParser::new(base_song);
     let (_rest, ()) = parser.parse_music_data(rest).map_err(|e| {
+        // the error holds all the data left to parse: log only its size
+        let e = e.map(|e| format!("{:?} with {} bytes left", e.code, e.input.len()));
         log::error!("Failed to parse music data: {e:?}");
         RuxError::ParsingError("Failed to parse music data".to_string())
     })?;
