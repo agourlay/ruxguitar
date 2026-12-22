@@ -7,6 +7,7 @@ use super::chord::{
 };
 use super::columns::{Column, column_annotations};
 use super::rhythm::stem_beams;
+use super::spans::{EffectRun, SpanEffect};
 use crate::parser::model::{
     Beat, BeatStrokeDirection, Duration, Measure, MeasureHeader, Note, QUARTER_TIME, SlideType,
 };
@@ -23,6 +24,8 @@ const ROW_SIGNATURE: f32 = 11.0;
 pub(super) const ROW_CHORD: f32 = 11.0;
 const ROW_TUPLET: f32 = 12.0;
 pub(super) const ROW_EFFECT_LINE: f32 = 12.0;
+// Let ring and palm mute each have a row, for their line to run level.
+pub(super) const ROW_SPAN: f32 = 12.0;
 const ROW_TEXT: f32 = 11.0;
 const ROW_PICK_STROKE: f32 = 10.0;
 // Lyrics sit under the staff, below the footer.
@@ -62,6 +65,8 @@ pub struct RowSpacing {
     pub(super) chord: f32,
     pub(super) tuplet: f32,
     pub(super) effects: f32,
+    pub(super) let_ring: f32,
+    pub(super) palm_mute: f32,
     pub(super) text: f32,
     pub(super) pick_stroke: f32,
     pub(super) staff_header: f32,
@@ -81,6 +86,8 @@ impl Default for RowSpacing {
             chord: 0.0,
             tuplet: 0.0,
             effects: 0.0,
+            let_ring: 0.0,
+            palm_mute: 0.0,
             text: 0.0,
             pick_stroke: 0.0,
             staff_header: STAFF_HEADER,
@@ -215,6 +222,8 @@ impl RowSpacing {
         self.chord = self.chord.max(other.chord);
         self.tuplet = self.tuplet.max(other.tuplet);
         self.effects = self.effects.max(other.effects);
+        self.let_ring = self.let_ring.max(other.let_ring);
+        self.palm_mute = self.palm_mute.max(other.palm_mute);
         self.text = self.text.max(other.text);
         self.pick_stroke = self.pick_stroke.max(other.pick_stroke);
         self.staff_header = self.staff_header.max(other.staff_header);
@@ -247,8 +256,26 @@ impl RowSpacing {
         self.tuplet_y() + self.tuplet
     }
 
+    /// Make room for the rows of `runs`.
+    pub(super) fn fit_runs(&mut self, runs: &[EffectRun]) {
+        for run in runs {
+            match run.effect {
+                SpanEffect::LetRing => self.let_ring = ROW_SPAN,
+                SpanEffect::PalmMute => self.palm_mute = ROW_SPAN,
+            }
+        }
+    }
+
+    pub(super) const fn span_y(self, effect: SpanEffect) -> f32 {
+        let let_ring_y = self.effects_y() + self.effects;
+        match effect {
+            SpanEffect::LetRing => let_ring_y,
+            SpanEffect::PalmMute => let_ring_y + self.let_ring,
+        }
+    }
+
     pub(super) const fn text_y(self) -> f32 {
-        self.effects_y() + self.effects
+        self.span_y(SpanEffect::PalmMute) + self.palm_mute
     }
 
     pub(super) const fn pick_stroke_y(self) -> f32 {

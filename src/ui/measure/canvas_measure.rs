@@ -6,6 +6,7 @@ use super::directions::draw_directions;
 use super::geometry::{BeatSlot, MeasureGeometry};
 use super::layout::{MEASURE_NOTES_PADDING, RowSpacing, SECOND_RHYTHM_BAND, Staff, measure_height};
 use super::rhythm::{draw_rhythm, draw_tuplet_bracket, tuplet_runs};
+use super::spans::{EffectRun, SpanEffect, draw_effect_run, effect_runs};
 use super::staff::{
     BarEnd, BarStart, draw_alternative_ending, draw_bar_end, draw_bar_start, draw_focused_box,
     draw_selection_fill, draw_string_lines, draw_time_signature,
@@ -41,6 +42,8 @@ pub struct CanvasMeasure {
     /// On a drum track, the rows of the other voices' beats with a note
     /// moved off a row already used in its column, by (voice, beat).
     drum_rows: HashMap<(usize, usize), Vec<i8>>,
+    /// Where let ring and palm mute hold, each in its row.
+    effect_runs: Vec<EffectRun>,
     pub total_measure_len: f32,
     pub vertical_measure_height: f32,
     has_time_signature: bool,
@@ -92,7 +95,11 @@ impl CanvasMeasure {
             |previous| measure_header.triplet_feel != previous.triplet_feel,
         );
         let has_lyrics = lyrics.iter().any(|syllable| !syllable.is_empty());
-        let row_needs = RowSpacing::for_measure(
+        let effect_runs: Vec<EffectRun> = SpanEffect::ALL
+            .into_iter()
+            .flat_map(|effect| effect_runs(effect, &track.measures, measure_id, &geometry.columns))
+            .collect();
+        let mut row_needs = RowSpacing::for_measure(
             measure,
             &geometry.columns,
             measure_header,
@@ -100,6 +107,7 @@ impl CanvasMeasure {
             has_key_signature || has_triplet_feel,
             has_lyrics,
         );
+        row_needs.fit_runs(&effect_runs);
         let vertical_measure_height = measure_height(row_needs, string_count);
         Self {
             measure_id,
@@ -112,6 +120,7 @@ impl CanvasMeasure {
             canvas_cache: Cache::default(),
             geometry,
             drum_rows,
+            effect_runs,
             total_measure_len,
             vertical_measure_height,
             has_time_signature,
@@ -423,6 +432,19 @@ impl CanvasMeasure {
                     &annotations,
                 );
             }
+        }
+
+        // the effects lasting several beats, carried over the bar lines
+        for &run in &self.effect_runs {
+            draw_effect_run(
+                frame,
+                colors,
+                run,
+                &scaled.edges,
+                self.is_first_on_line,
+                width,
+                staff.rows.span_y(run.effect),
+            );
         }
     }
 }

@@ -1,7 +1,8 @@
 //! Shared labels for sizing and drawing effects.
 use crate::parser::model::{Beat, GraceEffect, HarmonicEffect, NoteEffect, SlapEffect};
 
-/// An effect annotation stacked above a beat, one per line.
+/// An effect annotation stacked above a beat, one per line. Palm mute and let
+/// ring are not among them: they span beats, in rows of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Annotation {
     Text(&'static str),
@@ -43,12 +44,6 @@ pub(super) fn above_note_effect_annotation(note_effect: &NoteEffect) -> Vec<Anno
     }
     if note_effect.heavy_accentuated_note {
         texts.push("^");
-    }
-    if note_effect.palm_mute {
-        texts.push("P.M");
-    }
-    if note_effect.let_ring {
-        texts.push("L.R");
     }
     if note_effect.fade_in {
         texts.push("<");

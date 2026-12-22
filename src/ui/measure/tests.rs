@@ -10,12 +10,13 @@ use super::geometry::column_edges;
 use super::layout::{
     BEAT_LENGTH, DURATION_WIDTHS, LABEL_CHAR_WIDTH, LABEL_GAP, LABEL_MAX_EXTRA,
     MEASURE_NOTES_PADDING, MIN_BEAT_WIDTH, ROW_CHORD, ROW_DIRECTION, ROW_EFFECT_LINE, ROW_LYRIC,
-    ROW_MARKER, RowSpacing, SECOND_RHYTHM_BAND, beat_natural_width, label_extra_width,
+    ROW_MARKER, ROW_SPAN, RowSpacing, SECOND_RHYTHM_BAND, beat_natural_width, label_extra_width,
     lead_in_width, lyric_extra_width, spacing_for_quarter,
 };
 use super::rhythm::{
     MAX_BEAMS, beam_leans_right, beam_runs, division_length, is_rest, stem_beams, tuplet_runs,
 };
+use super::spans::{EffectRun, SpanEffect, effect_runs};
 use super::staff::{BarEnd, BarStart, CANVAS_MARGIN, focus_box_top};
 use crate::parser::model::{
     Beat, Chord, DirectionJump, Duration, KeySignature, MeasureHeader, Note, NoteEffect,
@@ -746,20 +747,20 @@ fn a_line_keeps_the_tallest_of_each_row() {
 #[test]
 fn shared_annotations_are_listed_once_in_order() {
     let mut muted = note_on(1, 0);
-    muted.effect.palm_mute = true;
+    muted.effect.accentuated_note = true;
     let mut ringing = note_on(2, 0);
-    ringing.effect.palm_mute = true;
-    ringing.effect.let_ring = true;
+    ringing.effect.accentuated_note = true;
+    ringing.effect.fade_in = true;
     assert_eq!(
         beat_annotations(&beat_with(vec![muted, ringing])),
-        [Annotation::Text("L.R"), Annotation::Text("P.M")]
+        [Annotation::Text("<"), Annotation::Text(">")]
     );
 }
 
 #[test]
 fn vibrato_trill_and_tremolo_bar_are_drawn_after_the_text_annotations() {
     let mut note = note_on(1, 0);
-    note.effect.palm_mute = true;
+    note.effect.accentuated_note = true;
     note.effect.vibrato = true;
     note.effect.tremolo_bar = Some(TremoloBarEffect::default());
     let mut trilled = note_on(2, 0);
@@ -769,7 +770,7 @@ fn vibrato_trill_and_tremolo_bar_are_drawn_after_the_text_annotations() {
     assert_eq!(
         beat_annotations(&beat_with(vec![note, trilled])),
         [
-            Annotation::Text("P.M"),
+            Annotation::Text(">"),
             Annotation::Vibrato,
             Annotation::Trill,
             Annotation::TremoloBar
@@ -1001,16 +1002,16 @@ fn the_second_voice_gets_its_rhythm_band() {
 #[test]
 fn an_effect_shared_by_both_voices_takes_one_line() {
     let mut first = run_of(&[1]);
-    first[0].notes[0].effect.palm_mute = true;
+    first[0].notes[0].effect.accentuated_note = true;
     let mut second = run_of(&[4, 4, 4, 4]);
-    second[0].notes[0].effect.palm_mute = true;
-    second[2].notes[0].effect.let_ring = true;
+    second[0].notes[0].effect.accentuated_note = true;
+    second[2].notes[0].effect.fade_in = true;
     let song = two_voice_song(first, second);
     let measure = &song.tracks[0].measures[0];
     let columns = measure_columns(measure);
     assert_eq!(
         column_annotations(measure, &columns[0]),
-        [Annotation::Text("P.M")]
+        [Annotation::Text(">")]
     );
     let rows = RowSpacing::for_measure(
         measure,
@@ -1108,4 +1109,193 @@ fn moved_drum_notes_do_not_land_on_each_other() {
     assert_eq!(moved.len(), 2);
     assert_ne!(moved[0], moved[1]);
     assert!(moved.iter().all(|row| ![4, 5].contains(row)));
+}
+
+/// Palm mute the notes of the beats listed.
+fn palm_muted(mut beats: Vec<Beat>, muted: &[usize]) -> Vec<Beat> {
+    for &index in muted {
+        beats[index].notes[0].effect.palm_mute = true;
+    }
+    beats
+}
+
+fn runs_of(effect: SpanEffect, measures: &[Measure], measure_id: usize) -> Vec<EffectRun> {
+    let columns = measure_columns(&measures[measure_id]);
+    effect_runs(effect, measures, measure_id, &columns)
+}
+
+fn measures_of(measures: Vec<Vec<Beat>>) -> Vec<Measure> {
+    let measure = |beats| Measure {
+        voices: vec![Voice { beats }],
+    };
+    measures.into_iter().map(measure).collect()
+}
+
+const fn run(first: usize, last: usize) -> EffectRun {
+    EffectRun {
+        effect: SpanEffect::PalmMute,
+        first,
+        last,
+        from_previous: false,
+        into_next: false,
+    }
+}
+
+#[test]
+fn a_palm_mute_runs_until_an_open_note_or_a_rest() {
+    let mut beats = palm_muted(run_of(&[8; 8]), &[0, 1, 2, 4, 6, 7]);
+    beats[5] = rest_at(8, beats[5].start);
+    let measures = measures_of(vec![beats]);
+    assert_eq!(
+        runs_of(SpanEffect::PalmMute, &measures, 0),
+        [run(0, 2), run(4, 4), run(6, 7)]
+    );
+    assert!(runs_of(SpanEffect::LetRing, &measures, 0).is_empty());
+}
+
+#[test]
+fn a_palm_mute_carries_over_the_bar_lines() {
+    let middle_run = |before: &[usize], after: &[usize]| {
+        let measures = [before, &[0, 1, 2, 3], after].map(|m| palm_muted(run_of(&[4; 4]), m));
+        runs_of(SpanEffect::PalmMute, &measures_of(measures.into()), 1)
+    };
+    let both = EffectRun {
+        from_previous: true,
+        into_next: true,
+        ..run(0, 3)
+    };
+    assert_eq!(middle_run(&[3], &[0]), [both]);
+    // the neighbours are muted, but not next to this measure
+    assert_eq!(middle_run(&[0], &[3]), [run(0, 3)]);
+}
+
+#[test]
+fn the_other_voice_does_not_interrupt_a_palm_mute() {
+    let runs = |second| {
+        let song = two_voice_song(run_of(&[8; 8]), second);
+        runs_of(SpanEffect::PalmMute, &song.tracks[0].measures, 0)
+    };
+    // muted halves under open eighths: one run over every column
+    assert_eq!(runs(palm_muted(run_of(&[2, 2]), &[0, 1])), [run(0, 7)]);
+    // a rest of that voice ends it, though nothing is drawn for it
+    let mut second = palm_muted(run_of(&[2, 2]), &[0]);
+    second[1] = rest_at(2, second[1].start);
+    assert_eq!(runs(second), [run(0, 3)]);
+}
+
+/// Tie the notes of the beats listed, without marking any effect on them.
+fn tied(mut beats: Vec<Beat>, ties: &[usize]) -> Vec<Beat> {
+    for &index in ties {
+        beats[index].notes[0].kind = NoteType::Tie;
+    }
+    beats
+}
+
+#[test]
+fn a_let_ring_holds_through_unmarked_ties() {
+    let let_ring = EffectRun {
+        effect: SpanEffect::LetRing,
+        ..run(0, 0)
+    };
+    // rung on the last beat, then held for a whole measure and a beat more
+    let mut first = run_of(&[4; 4]);
+    first[3].notes[0].effect.let_ring = true;
+    let held = tied(run_of(&[4; 4]), &[0, 1, 2, 3]);
+    let measures = measures_of(vec![first, held, tied(run_of(&[4; 4]), &[0])]);
+    let runs = |measure| runs_of(SpanEffect::LetRing, &measures, measure);
+    assert_eq!(
+        runs(0),
+        [EffectRun {
+            first: 3,
+            last: 3,
+            into_next: true,
+            ..let_ring
+        }]
+    );
+    assert_eq!(
+        runs(1),
+        [EffectRun {
+            last: 3,
+            from_previous: true,
+            into_next: true,
+            ..let_ring
+        }]
+    );
+    assert_eq!(
+        runs(2),
+        [EffectRun {
+            from_previous: true,
+            ..let_ring
+        }]
+    );
+}
+
+#[test]
+fn a_tie_only_holds_the_let_ring_of_its_own_note() {
+    let runs = |beats| runs_of(SpanEffect::LetRing, &measures_of(vec![beats]), 0);
+    // a tie from a plain note, and one with nothing before it
+    assert!(runs(tied(run_of(&[4; 4]), &[0, 2])).is_empty());
+    // the note let ring is on another string
+    let mut beats = tied(run_of(&[4; 4]), &[1]);
+    let string = beats[0].notes[0].string;
+    let mut ringing = note_on(string + 1, 0);
+    ringing.effect.let_ring = true;
+    beats[0].notes.push(ringing);
+    assert_eq!(runs(beats).iter().map(|run| run.last).max(), Some(0));
+}
+
+#[test]
+fn a_let_ring_note_is_held_under_the_other_strings() {
+    let runs = |second_rings| {
+        let mut beats = tied(run_of(&[4; 4]), &[2]);
+        beats[0].notes[0].effect.let_ring = true;
+        beats[1].notes[0].string += 1;
+        beats[1].notes[0].effect.let_ring = second_rings;
+        let measures = measures_of(vec![beats]);
+        let runs = runs_of(SpanEffect::LetRing, &measures, 0);
+        runs.iter()
+            .map(|run| (run.first, run.last))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(runs(true), [(0, 2)]);
+    // a note played without it ends the ringing
+    assert_eq!(runs(false), [(0, 0)]);
+}
+
+#[test]
+fn a_palm_mute_ends_at_an_unmarked_tie() {
+    let measures = measures_of(vec![tied(palm_muted(run_of(&[4; 4]), &[0]), &[1])]);
+    assert_eq!(runs_of(SpanEffect::PalmMute, &measures, 0), [run(0, 0)]);
+}
+
+#[test]
+fn a_measure_of_held_notes_has_room_for_its_let_ring() {
+    let mut first = run_of(&[4; 4]);
+    first[3].notes[0].effect.let_ring = true;
+    let held = tied(run_of(&[4; 4]), &[0]);
+    let song = Rc::new(Song {
+        tracks: vec![Track {
+            strings: (1..=6).map(|string| (string, 40)).collect(),
+            measures: measures_of(vec![first, held]),
+            ..Default::default()
+        }],
+        measure_headers: vec![MeasureHeader::default(), MeasureHeader::default()],
+        ..Default::default()
+    });
+    let rows = CanvasMeasure::new(1, 0, song, false, false, vec![]).row_needs();
+    assert_eq!((rows.let_ring, rows.palm_mute), (ROW_SPAN, 0.0));
+}
+
+#[test]
+fn palm_mute_and_let_ring_have_a_row_each() {
+    let mut beats = palm_muted(run_of(&[4; 4]), &[0, 1]);
+    beats[3].notes[0].effect.let_ring = true;
+    let song = one_measure_song(beats);
+    let rows = CanvasMeasure::new(0, 0, song, false, false, vec![]).row_needs();
+    assert_eq!((rows.let_ring, rows.palm_mute), (ROW_SPAN, ROW_SPAN));
+    assert_eq!(rows.effects, 0.0);
+    assert_eq!(
+        rows.span_y(SpanEffect::PalmMute),
+        rows.span_y(SpanEffect::LetRing) + ROW_SPAN
+    );
 }

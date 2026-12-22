@@ -8,6 +8,7 @@ mod effects;
 mod geometry;
 mod layout;
 mod rhythm;
+mod spans;
 mod staff;
 #[cfg(test)]
 mod tests;

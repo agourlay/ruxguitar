@@ -1,10 +1,11 @@
-use super::{one_measure_song, rest_at, run_of, two_voice_song};
+use super::{one_measure_song, palm_muted, rest_at, run_of, two_voice_song};
 use crate::parser::model::{
     BendEffect, BendPoint, Chord, DirectionJump, DirectionTarget, QUARTER_TIME, Song,
 };
 use crate::ui::measure::CanvasMeasure;
 use crate::ui::measure::chord::CHORD_STRING_SPACING;
 use crate::ui::measure::layout::{MEASURE_NOTES_PADDING, Staff};
+use crate::ui::measure::spans::SpanEffect;
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::renderer::Headless;
 use iced::mouse::Cursor;
@@ -182,4 +183,18 @@ fn a_sign_is_drawn_at_the_start_of_its_measure_and_a_jump_at_the_end() {
     assert_eq!(ends(&segno), (true, false));
     let jump = rendered(None, Some(DirectionJump::DaSegnoAlCoda));
     assert_eq!(ends(&jump), (false, true));
+}
+
+#[test]
+fn a_palm_mute_draws_a_line_up_to_the_last_muted_note() {
+    let muted = [0, 1, 2];
+    let score = RenderedMeasure::new(one_measure_song(palm_muted(run_of(&[4; 4]), &muted)));
+    let top = score.staff.rows.span_y(SpanEffect::PalmMute) as usize;
+    let row = top..top + score.staff.rows.palm_mute as usize;
+    let start = MEASURE_NOTES_PADDING as usize;
+    let spacing = (score.width - 2 * start) / 4;
+    for (beat, drawn) in [true, true, true, false].into_iter().enumerate() {
+        let x = start + spacing * beat;
+        assert_eq!(score.has_ink(x..x + spacing, row.clone()), drawn, "{beat}");
+    }
 }
