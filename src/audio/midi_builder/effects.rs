@@ -125,7 +125,7 @@ pub(super) fn apply_duration_effect(
 }
 
 pub(super) fn apply_static_duration(tempo: u32, duration: u32, maximum: u32) -> u32 {
-    let value = tempo * duration / 60;
+    let value = tempo.saturating_mul(duration) / 60;
     value.min(maximum)
 }
 
@@ -481,6 +481,9 @@ mod tests {
     fn a_static_duration_follows_the_tempo_up_to_the_note_length() {
         assert_eq!(apply_static_duration(120, DEFAULT_DURATION_DEAD, 1000), 60);
         assert_eq!(apply_static_duration(120, DEFAULT_DURATION_DEAD, 40), 40);
+        // the tempo of a corrupt file
+        let fastest = apply_static_duration(u32::MAX, DEFAULT_DURATION_DEAD, 1000);
+        assert_eq!(fastest, 1000);
     }
 
     #[test]

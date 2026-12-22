@@ -546,8 +546,12 @@ fn chord_of(chords: &[GpxChord], gp_beat: &GpxBeat) -> Option<Chord> {
             // gpx frets are relative to the base fret, except 0 which is an
             // open string, and stored in reverse string order compared to the
             // engine model, like TuxGuitar
-            let absolute = if *value == 0 { 0 } else { value + base_fret };
-            chord.strings[string_count - i - 1] = absolute as i8;
+            let absolute = if *value == 0 {
+                0
+            } else {
+                value.saturating_add(base_fret)
+            };
+            chord.strings[string_count - i - 1] = absolute.clamp(-1, i32::from(i8::MAX)) as i8;
         }
     }
     Some(chord)
@@ -587,7 +591,7 @@ fn build_note(
         } else {
             string_for(strings, beat_notes, gm_value)?
         };
-        (gm_value - string_tuning, string_number)
+        (gm_value.saturating_sub(string_tuning), string_number)
     };
 
     if value < 0 || string <= 0 || string > string_count {
@@ -595,7 +599,7 @@ fn build_note(
     }
 
     let mut note = Note::new(NoteEffect::default());
-    note.value = value as i16;
+    note.value = value.min(i32::from(i16::MAX)) as i16;
     note.string = string as i8;
     note.velocity = velocity;
     note.kind = if gp_note.tie_destination {
@@ -642,7 +646,8 @@ fn midi_value_of(gp_note: &GpxNote) -> Option<i32> {
     if gp_note.midi_number >= 0 {
         Some(gp_note.midi_number)
     } else if gp_note.tone >= 0 && gp_note.octave >= 0 {
-        Some(gp_note.tone + (12 * gp_note.octave - 12))
+        let octave_key = (gp_note.octave - 1).saturating_mul(12);
+        Some(octave_key.saturating_add(gp_note.tone))
     } else if gp_note.element >= 0 {
         // the table has duplicate element/variation keys and TuxGuitar's
         // break-less loop keeps the last match
@@ -720,12 +725,14 @@ fn trill_of(gp_note: &GpxNote, initial_fret: i32) -> Option<TrillEffect> {
     if gp_note.trill <= 0 {
         return None;
     }
-    let diff = gp_note.trill - gp_note.midi_number;
+    let diff = gp_note.trill.saturating_sub(gp_note.midi_number);
     // GPX uses 480 ticks per quarter; ruxguitar uses QUARTER_TIME (960).
-    let ticks = (gp_note.trill_duration * 2).max(1) as u32;
+    let ticks = gp_note.trill_duration.saturating_mul(2).max(1) as u32;
     let value = (QUARTER_TIME * 4 / ticks).clamp(1, 64) as u16;
     Some(TrillEffect {
-        fret: (initial_fret + diff) as i8,
+        fret: initial_fret
+            .saturating_add(diff)
+            .clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
         duration: Duration {
             value,
             ..Default::default()
@@ -740,7 +747,7 @@ fn tremolo_picking_of(gp_beat: &GpxBeat) -> Option<TremoloPickingEffect> {
     }
     Some(TremoloPickingEffect {
         duration: Duration {
-            value: (i32::from(QUARTER) * tremolo[1]).clamp(1, 64) as u16,
+            value: i32::from(QUARTER).saturating_mul(tremolo[1]).clamp(1, 64) as u16,
             ..Default::default()
         },
     })
@@ -891,7 +898,7 @@ fn grace_of(previous: &PreviousBeat, current_note: &GpxNote) -> Option<GraceEffe
 
     Some(GraceEffect {
         duration,
-        fret: grace_note.fret.max(0) as i8,
+        fret: grace_note.fret.clamp(0, i32::from(i8::MAX)) as i8,
         is_dead: grace_note.muted_enabled,
         is_on_beat: grace_type == "OnBeat",
         transition,
@@ -1193,6 +1200,47 @@ mod tests {
         let bass = first_chord(&song, 1);
         assert_eq!(bass.name, "A5");
         assert_eq!(bass.length, 4);
+    }
+
+    #[test]
+    fn corrupt_values_do_not_overflow() {
+        let chords = [GpxChord {
+            base_fret: Some(i32::MAX),
+            frets: vec![Some(i32::MAX), Some(0)],
+            ..Default::default()
+        }];
+        let beat = GpxBeat {
+            chord_id: Some(chords[0].id),
+            tremolo: Some(vec![1, i32::MAX]),
+            ..Default::default()
+        };
+        let chord = chord_of(&chords, &beat).unwrap();
+        assert_eq!(chord.strings, [0, i8::MAX]);
+        let picking = tremolo_picking_of(&beat).unwrap();
+        assert_eq!(picking.duration.value, 64);
+
+        let mut note = GpxNote {
+            tone: i32::MAX,
+            octave: i32::MAX,
+            trill: i32::MAX,
+            trill_duration: i32::MAX,
+            ..Default::default()
+        };
+        assert_eq!(midi_value_of(&note), Some(i32::MAX));
+        note.midi_number = i32::MIN;
+        let trill = trill_of(&note, i32::MAX).unwrap();
+        assert_eq!(trill.duration.value, 1);
+        assert_eq!(trill.fret, i8::MAX);
+
+        let fretted = GpxNote {
+            string: 0,
+            fret: i32::MAX,
+            ..Default::default()
+        };
+        let strings = [(1, 40)];
+        let previous = PreviousBeat::default();
+        let note = build_note(&fretted, &strings, false, &[], 95, &beat, &previous).unwrap();
+        assert_eq!(note.value, i16::MAX);
     }
 
     // gpx strings are stored in reverse order compared to the engine model

@@ -5,9 +5,9 @@ use super::schedule::NoteAction;
 use super::*;
 use crate::audio::midi_event::{FIRST_TICK, MidiEventType};
 use crate::parser::model::{
-    Beat, BeatStroke, BeatStrokeDirection, DEFAULT_BANK, DEFAULT_PERCUSSION_BANK, DEFAULT_VELOCITY,
-    GraceEffect, HarmonicEffect, Measure, MeasureHeader, Note, NoteEffect, QUARTER_TIME, SlideType,
-    Song, TempoChange, TrillEffect, Voice,
+    Beat, BeatStroke, BeatStrokeDirection, BendEffect, BendPoint, DEFAULT_BANK,
+    DEFAULT_PERCUSSION_BANK, DEFAULT_VELOCITY, GraceEffect, HarmonicEffect, Measure, MeasureHeader,
+    Note, NoteEffect, QUARTER_TIME, SlideType, Song, TempoChange, Track, TrillEffect, Voice,
 };
 
 fn bend_mode(note: &Note, percussion: bool) -> bool {
@@ -311,6 +311,76 @@ fn a_slide_glides_to_the_target_then_resets_the_wheel() {
     assert!(bends[..8].is_sorted_by_key(|(_, value)| *value));
     assert_eq!(bends[7], (QUARTER_TIME, 64 + 11));
     assert_eq!(bends[8], (QUARTER_TIME, 64));
+}
+
+#[test]
+fn a_slide_between_corrupt_frets_stays_in_the_wheel_range() {
+    let mut builder = MidiBuilder::new();
+    let target = (QUARTER_TIME * 64, i16::MAX);
+    builder.add_slide(OUTPUT, 0, i16::MIN, target);
+    let bends = pitch_bends(&builder.events);
+    assert!(bends.iter().all(|(_, value)| (0..=127).contains(value)));
+    assert_eq!(bends.last(), Some(&(target.0, 64)));
+}
+
+#[test]
+fn a_bend_going_back_in_time_jumps_to_its_next_point() {
+    let mut builder = MidiBuilder::new();
+    let point = |position, value| BendPoint { position, value };
+    let bend = BendEffect {
+        points: vec![point(12, 0), point(0, 4)],
+    };
+    let effect = PitchEffect::Bend(&bend);
+    builder.apply_pitch(OUTPUT, span(0, QUARTER_TIME), 5, effect);
+    // no step leaves the note
+    let bends = pitch_bends(&builder.events);
+    assert!(bends.len() > 2);
+    assert!(bends.iter().all(|&(tick, _)| tick <= QUARTER_TIME));
+}
+
+#[test]
+fn a_corrupt_tuning_plays_in_the_key_range() {
+    for (offset, tuning, key) in [
+        (i32::MAX, i32::MAX, 127),
+        (0, i32::MAX, 127),
+        (i32::MIN, i32::MIN, 0),
+    ] {
+        let mut note = Note::new(NoteEffect {
+            harmonic: Some(HarmonicEffect::Natural),
+            ..NoteEffect::default()
+        });
+        note.string = 1;
+        note.value = 12;
+        let beat = Beat {
+            start: QUARTER_TIME,
+            empty: false,
+            notes: vec![note],
+            ..Beat::default()
+        };
+        let song = Song {
+            midi_channels: vec![file_channel(0, 1)],
+            measure_headers: vec![MeasureHeader::default()],
+            tracks: vec![Track {
+                offset,
+                strings: vec![(1, tuning)],
+                measures: vec![Measure {
+                    voices: vec![Voice { beats: vec![beat] }],
+                }],
+                ..Track::default()
+            }],
+            ..Song::default()
+        };
+        let events = MidiBuilder::new().build_for_song(&song);
+        let track: Vec<MidiEvent> = events
+            .into_iter()
+            .filter(|event| event.source == EventSource::Track(0))
+            .collect();
+        let keys: Vec<i32> = notes_played(&track).iter().map(|note| note.1).collect();
+        assert!(
+            !keys.is_empty() && keys.iter().all(|&k| k == key),
+            "{keys:?}"
+        );
+    }
 }
 
 #[test]

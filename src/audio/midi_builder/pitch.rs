@@ -70,7 +70,8 @@ impl MidiBuilder {
         let length = (target_tick - start) as i32;
         let points = length / (QUARTER_TIME / 8) as i32;
         for p_offset in 1..=points {
-            let tone = ((length / points) * p_offset * distance) as f32 / length as f32;
+            let tone =
+                ((length / points) * p_offset).saturating_mul(distance) as f32 / length as f32;
             let bend = DEFAULT_BEND as i32 + (tone * DEFAULT_BEND_SEMI_TONE * 2.0) as i32;
             let bend_tick = start as i32 + (length / points) * p_offset;
             self.add_pitch_bend(output, bend_tick as u32, bend);
@@ -188,7 +189,9 @@ impl MidiBuilder {
     ) {
         if value != next_value {
             let next_bend_start = span.start + next_point.get_time(span.duration);
-            let width = (next_bend_start - bend_start) as f32 / (next_value - value).abs() as f32;
+            // the points of a corrupt file may go back in time
+            let length = next_bend_start.saturating_sub(bend_start);
+            let width = length as f32 / (next_value - value).abs() as f32;
             let width = width as u32;
             // ascending
             if value < next_value {
@@ -282,7 +285,7 @@ pub(super) fn harmonic_key(harmonic: &HarmonicEffect, note_value: i16, initial_k
         HarmonicEffect::Tapped { right_hand_fret } => right_hand_fret
             .and_then(|right_hand_fret| {
                 NATURAL_FREQUENCIES.iter().find(|(harmonic_value, _)| {
-                    i16::from(right_hand_fret) - note_value == *harmonic_value as i16
+                    i16::from(right_hand_fret).saturating_sub(note_value) == *harmonic_value as i16
                 })
             })
             .map_or(initial_key + NATURAL_FREQUENCIES[0].1, |(_, frequency)| {

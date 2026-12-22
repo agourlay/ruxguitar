@@ -190,7 +190,12 @@ impl MidiBuilder {
                 action,
                 note,
                 span,
-                base_key: track.offset + string_tuning,
+                // the tuning of a corrupt file can be anything: bounded, the
+                // frets and harmonics added to it can't overflow
+                base_key: track
+                    .offset
+                    .saturating_add(string_tuning)
+                    .clamp(i16::MIN.into(), i16::MAX.into()),
                 velocity: apply_velocity_effect(note, previous_note, midi_channel),
             };
             self.play_note(output, plan, playback_order[playback_index].1, tempo);

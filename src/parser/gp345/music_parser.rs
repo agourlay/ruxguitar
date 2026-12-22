@@ -251,9 +251,9 @@ impl MusicParser {
     fn parse_track_channel(&mut self) -> impl FnMut(&[u8]) -> IResult<&[u8], i32> + '_ {
         log::debug!("Parsing track channel");
         |i| {
-            let (i, (mut gm_channel_1, mut gm_channel_2)) = (parse_int, parse_int).parse(i)?;
-            gm_channel_1 -= 1;
-            gm_channel_2 -= 1;
+            let (i, (gm_channel_1, gm_channel_2)) = (parse_int, parse_int).parse(i)?;
+            let gm_channel_1 = gm_channel_1.saturating_sub(1);
+            let gm_channel_2 = gm_channel_2.saturating_sub(1);
 
             log::debug!("Track channel gm1: {gm_channel_1} gm2: {gm_channel_2}");
 
@@ -823,6 +823,15 @@ mod tests {
         assert_eq!(parser.get_tied_note_value(2, 0), -1);
         let note = note_from(&parser, &[0x20, 2, 0]);
         assert_eq!(note.value, 0);
+    }
+
+    #[test]
+    fn a_corrupt_track_channel_is_not_found() {
+        let mut parser = parser(GpVersion::GP5);
+        let bytes = [int(i32::MIN), int(i32::MIN)].concat();
+        let (rest, channel) = parser.parse_track_channel()(&bytes).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(channel, i32::MIN);
     }
 
     #[test]
